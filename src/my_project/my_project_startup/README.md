@@ -1,13 +1,6 @@
-# my_project_startup
+## 实时运行日志
 
-该包用于集中管理启动流程，包含核心节点的启动顺序与参数透传。
-
-## 实验诊断日志
-
-沿用 rqt 的“导出诊断日志”按钮，导出至原有数据根目录的 `diagnostic_logs`。
-不再使用独立 experiment_logger。日志在 UI 内存中压缩缓存，仅点击按钮时生成
-`diagnostic_log_<时间>.jsonl.gz`；打印结束不会自动导出。详见 UI 包的
-`DIAGNOSTIC_LOG.md`。
+rqt 右下角的“实时写盘运行日志”复选框控制 `runtime_log_enabled`。默认不勾选，即不创建运行日志会话、不写盘。勾选后仅在下一次启动节点时生效，日志写入 `runtime_log_root`（默认 `$HOME/kuka_ram_ws/data/runtime_logs`）。该开关同时作用于 runtime logger、RSI、UART 和延迟监控；旧的 UI 内存诊断日志导出已移除。
 
 ## 默认启动顺序
 

@@ -238,7 +238,7 @@ public:
     //订阅心跳包
 
     // ---- runtime logging parameters ----
-    runtime_log_enabled_ = declare_parameter<bool>("runtime_log_enabled", true);
+    runtime_log_enabled_ = declare_parameter<bool>("runtime_log_enabled", false);
     run_id_ = declare_parameter<std::string>("run_id", "");
     producer_epoch_ = make_producer_epoch();
     runtime_log_socket_ = declare_parameter<std::string>("runtime_log_socket", "");

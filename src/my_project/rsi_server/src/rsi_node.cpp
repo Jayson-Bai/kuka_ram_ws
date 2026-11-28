@@ -194,7 +194,7 @@ public:
     fast_first_reply_ = declare_parameter<bool>("fast_first_reply", true);  //仅首个KUKA包快速回包，不推进挤出链路
 
     // ---- RSI telemetry parameters ----
-    runtime_log_enabled_ = declare_parameter<bool>("runtime_log_enabled", true);
+    runtime_log_enabled_ = declare_parameter<bool>("runtime_log_enabled", false);
     run_id_ = declare_parameter<std::string>("run_id", "");
     producer_epoch_ = make_producer_epoch();
     runtime_log_socket_ = declare_parameter<std::string>("runtime_log_socket", "");

@@ -71,7 +71,7 @@ public:
     stats_window_limit_ = declare_parameter<int>("latency_stats_window_limit", 5000);
 
     // ---- runtime logging ----
-    runtime_log_enabled_ = declare_parameter<bool>("runtime_log_enabled", true);
+    runtime_log_enabled_ = declare_parameter<bool>("runtime_log_enabled", false);
     run_id_ = declare_parameter<std::string>("run_id", "");
     runtime_log_socket_ = declare_parameter<std::string>("runtime_log_socket", "");
     shutdown_drain_ms_ = declare_parameter<int>(

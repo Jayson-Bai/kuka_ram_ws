@@ -12,7 +12,6 @@ import threading
 import time
 import math
 from collections import deque
-from .diagnostic_log import DiagnosticLog
 
 from my_project_interfaces.msg import UiStatus, ExtruderLatencyStatus, TrajectoryPoint
 
@@ -126,6 +125,8 @@ LAUNCH_PARAMS = [
     ("event_queue_limit", "2000", "UI 事件队列上限", "系统管理器"),
     ("print_time_update_period_ms", "500", "预计时间更新周期（ms）", "系统管理器"),
     ("tool_change_fixed_time_s", "15.0", "实测换头固定耗时（s）", "系统管理器"),
+    ("runtime_log_enabled", "false",
+     "实时写盘运行日志（下次启动生效）", "运行日志"),
     ("latency_publish_period_ms", "300", "延迟状态发布周期（ms）", "延迟监控"),
     ("latency_history_limit", "5000", "RSI 心跳缓存数量", "延迟监控"),
     ("latency_stats_window_limit", "5000", "延迟统计窗口样本数", "延迟监控"),
@@ -1222,7 +1223,6 @@ class _UiStatusWidget(QtWidgets.QWidget):
         self._print_test_requested_target_tool = None
         self._print_test_resin_z_floor = None
         self._uart_log_history = deque(maxlen=2000)
-        self._diagnostic_log_history = DiagnosticLog()
         self._selected_npz_dir = None
         self._selected_npz_launch_path = None
         _ensure_default_data_dirs()
@@ -3361,9 +3361,13 @@ class _UiStatusWidget(QtWidgets.QWidget):
         ), 2)
         print_test_layout.addLayout(action_columns)
 
-        self._btn_export_uart_log = QtWidgets.QPushButton("导出诊断日志")
-        self._btn_export_uart_log.setMinimumHeight(36)
-        self._btn_export_uart_log.setCursor(QtCore.Qt.PointingHandCursor)
+        self._runtime_log_check = QtWidgets.QCheckBox(
+            "实时写盘运行日志（下次启动生效）")
+        self._runtime_log_check.setObjectName("chkRuntimeLog")
+        self._runtime_log_check.setChecked(False)
+        self._runtime_log_check.setToolTip(
+            "控制 runtime_logger 及 RSI、UART、延迟监控的白名单运行日志写盘。"
+            "默认不写盘；此开关为启动参数，修改后需重新启动节点。")
 
         self._test_status = QtWidgets.QLabel("未进入测试。")
         self._test_status.setObjectName("fieldLabel")
@@ -3386,7 +3390,7 @@ class _UiStatusWidget(QtWidgets.QWidget):
         self._btn_test_print_fiber.clicked.connect(self._on_print_test_print_fiber)
         self._btn_test_print_composite.clicked.connect(self._on_print_test_print_composite)
         self._btn_test_cut.clicked.connect(self._on_print_test_cut)
-        self._btn_export_uart_log.clicked.connect(self._on_export_diagnostic_log)
+        self._runtime_log_check.toggled.connect(self._on_runtime_log_toggled)
 
         # ======== Launch Control 区域 ========
         launch_box = QtWidgets.QGroupBox("启动")
@@ -3458,7 +3462,7 @@ class _UiStatusWidget(QtWidgets.QWidget):
         col2_layout.addWidget(control_box)
         col2_layout.addWidget(latency_box)
         col2_layout.addStretch(1)
-        col2_layout.addWidget(self._btn_export_uart_log)
+        col2_layout.addWidget(self._runtime_log_check)
 
         layout.addLayout(col0_layout, 1, 0)
         layout.addLayout(col1_layout, 1, 1)
@@ -3914,59 +3918,6 @@ class _UiStatusWidget(QtWidgets.QWidget):
 
     def current_tool_id(self):
         return self._current_tool_id
-
-    def _format_diagnostic_time(self, epoch):
-        local = time.localtime(epoch)
-        ms = int((epoch - int(epoch)) * 1000)
-        return time.strftime("%Y-%m-%d %H:%M:%S", local) + f".{ms:03d}"
-
-    def _append_diagnostic(self, source, kind, detail):
-        epoch = time.time()
-        record = {
-            "time_epoch": epoch,
-            "host_monotonic_ns": time.monotonic_ns(),
-            "source": str(source),
-            "kind": str(kind),
-            "detail": detail,
-        }
-        self._diagnostic_log_history.append(record)
-
-    def _trajectory_diagnostic(self, traj):
-        return {
-            "seq": int(getattr(traj, "seq", 0)),
-            "tool_id": int(getattr(traj, "tool_id", 0)),
-            "x": float(getattr(traj, "x", 0.0)),
-            "y": float(getattr(traj, "y", 0.0)),
-            "z": float(getattr(traj, "z", 0.0)),
-            "a": float(getattr(traj, "a", 0.0)),
-            "b": float(getattr(traj, "b", 0.0)),
-            "c": float(getattr(traj, "c", 0.0)),
-            "e": float(getattr(traj, "e", 0.0)),
-        }
-
-    def _event_diagnostic(self, event):
-        return {
-            "event_type": str(getattr(event, "event_type", "") or ""),
-            "payload": str(getattr(event, "payload", "") or ""),
-            "event_src_line": int(getattr(event, "event_src_line", 0)),
-            "trigger_seq": int(getattr(event, "trigger_seq", 0)),
-        }
-
-    def _printhead_diagnostic(self, ps):
-        return {
-            "ready_for_motion": bool(getattr(ps, "ready_for_motion", False)),
-            "ready_event_seq": int(getattr(ps, "ready_event_seq", 0)),
-            "ready_event_type": str(getattr(ps, "ready_event_type", "") or ""),
-            "fan_ok_cf": bool(getattr(ps, "fan_ok_cf", False)),
-            "fan_ok_resin": bool(getattr(ps, "fan_ok_resin", False)),
-            "current_temp_cf": float(getattr(ps, "current_temp_cf", 0.0)),
-            "target_temp_cf": float(getattr(ps, "target_temp_cf", 0.0)),
-            "current_temp_resin": float(getattr(ps, "current_temp_resin", 0.0)),
-            "target_temp_resin": float(getattr(ps, "target_temp_resin", 0.0)),
-            "current_tool": int(getattr(ps, "current_tool", 0)),
-            "error_code": int(getattr(ps, "error_code", 0)),
-            "raw": str(getattr(ps, "raw", "") or ""),
-        }
 
     def _show_latency_detail(self):
         self._latency_diag_widget.adjustSize()
@@ -4434,10 +4385,6 @@ class _UiStatusWidget(QtWidgets.QWidget):
     # ---- Print test ----
 
     def _set_print_test_status(self, text, color=None):
-        self._append_diagnostic(
-            "ui", "print_test_status", {
-                "text": str(text), "color": str(
-                    color or "")})
         self._test_status.setText(text)
         if color:
             self._test_status.setStyleSheet(f"color: {color};")
@@ -4676,7 +4623,6 @@ class _UiStatusWidget(QtWidgets.QWidget):
         self._print_test_requested_target_tool = None
         self._print_test_resin_z_floor = None
         self._uart_log_history.clear()
-        self._append_diagnostic("ui", "session_boundary", {"reason": "print_test_prepare"})
         self._uart_log_text.clear()
         self._uart_log_latest_display = ""
         self._uart_log_summary.setText("测试日志已清空")
@@ -6113,28 +6059,6 @@ class _UiStatusWidget(QtWidgets.QWidget):
         self._uart_log_summary.setText(f"最近日志: {ts}")
         self._uart_log_text.appendPlainText(entry)
 
-    def _on_export_diagnostic_log(self):
-        stamp = time.strftime("%Y%m%d_%H%M%S") + f"_{time.time_ns() % 1000000000:09d}"
-        # Keep diagnostic exports separate from temporary NPZ/GCode runs.
-        out_dir = str(_DEFAULT_DATA_ROOT / "diagnostic_logs")
-        os.makedirs(out_dir, exist_ok=True)
-        path = os.path.join(out_dir, f"diagnostic_log_{stamp}.jsonl.gz")
-        if not self._diagnostic_log_history:
-            self._append_diagnostic("ui", "empty", {"message": "当前没有诊断日志"})
-        self._append_diagnostic("ui", "export_metadata", {
-            "schema_version": 2,
-            "timestamp_semantics": "UI callback observation, not device execution",
-            "retention": "full UI session; no sampling or capacity cutoff",
-            "encoding": "gzip JSONL; time derived from time_epoch; UART fields derived from line",
-            "records_before_export": self._diagnostic_log_history.record_count,
-        })
-        try:
-            self._diagnostic_log_history.export(path)
-        except OSError as exc:
-            self._set_print_test_status(f"诊断日志导出失败: {exc}", "#b71c1c")
-            return
-        self._set_print_test_status(f"诊断日志已导出: {path}", "#1b6e3c")
-
     def _show_uart_log_detail(self):
         detail_text = "\n".join(self._uart_log_history) or self._uart_log_latest_display
         dialog = _LogDetailDialog("UART 日志放大查看", detail_text, self)
@@ -6198,6 +6122,8 @@ class MyProjectUiPlugin(Plugin):
         self._widget._btn_stop_launch.clicked.connect(self._on_stop_launch)
         self._widget._uniform_baseline_check.toggled.connect(
             self._on_uniform_baseline_toggled)
+        self._widget._runtime_log_check.toggled.connect(
+            self._on_runtime_log_toggled)
 
         self._node.create_subscription(
             UiStatus, "/ui/status", self._on_status, 10
@@ -6541,6 +6467,15 @@ class MyProjectUiPlugin(Plugin):
         else:
             self._widget._launch_status.setText(
                 "已恢复正常 seq_bound 派发。")
+
+    def _on_runtime_log_toggled(self, checked):
+        self._launch_params["runtime_log_enabled"] = "true" if checked else "false"
+        if checked:
+            self._widget._launch_status.setText(
+                "已选择实时写盘运行日志，下次启动生效。")
+        else:
+            self._widget._launch_status.setText(
+                "已关闭实时写盘运行日志，下次启动生效。")
 
     def _on_launch(self):
         if (

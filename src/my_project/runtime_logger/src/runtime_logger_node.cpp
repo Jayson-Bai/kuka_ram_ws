@@ -47,7 +47,7 @@ public:
   RuntimeLoggerNode()
   : Node("runtime_logger_node")
   {
-    enabled_ = declare_parameter<bool>("runtime_log_enabled", true);
+    enabled_ = declare_parameter<bool>("runtime_log_enabled", false);
     // Default log root is $HOME/kuka_ram_ws/data/runtime_logs so the
     // same binary works on hosts with a different username or a
     // relocated workspace without a launch override.

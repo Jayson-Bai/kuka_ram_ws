@@ -486,7 +486,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "runtime_log_enabled",
-            default_value="true",
+            default_value="false",
             description="启用白名单运行日志（仅记录六类业务字段）。",
         ),
         DeclareLaunchArgument(

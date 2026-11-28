@@ -61,61 +61,20 @@ def test_left_column_keeps_system_status_first_and_logs_stretch_to_shared_bottom
         "col1_layout.addWidget(uart_log_box)")
 
 
-def test_uart_log_export_button_is_standalone_at_right_column_bottom():
+def test_runtime_log_checkbox_is_standalone_at_right_column_bottom():
     src = _source()
 
     print_test_section = src.split(
-        '        # ======== Print Test 区域 ========', 1)[1].split(
-        '        # ======== Launch Control 区域 ========', 1)[0]
+        '        # ======== Print Test', 1)[1].split(
+        '        # ======== Launch Control', 1)[0]
     col2_section = src.split('        # Add all boxes to col2_layout in the desired order', 1)[
         1].split('        layout.addLayout(col0_layout, 1, 0)', 1)[0]
-    assert 'QtWidgets.QPushButton("导出诊断日志")' in src
-    assert "self._btn_export_uart_log.clicked.connect(self._on_export_diagnostic_log)" in src
-    assert 'print_test_layout.addWidget(self._btn_export_uart_log)' not in print_test_section
+    assert 'self._runtime_log_check = QtWidgets.QCheckBox(' in src
+    assert 'print_test_layout.addWidget(self._runtime_log_check)' not in print_test_section
     assert 'col2_layout.addStretch(1)' in col2_section
-    assert 'col2_layout.addWidget(self._btn_export_uart_log)' in col2_section
+    assert 'col2_layout.addWidget(self._runtime_log_check)' in col2_section
     assert col2_section.index('col2_layout.addStretch(1)') < col2_section.index(
-        'col2_layout.addWidget(self._btn_export_uart_log)')
-
-
-def test_diagnostic_log_exports_time_aligned_runtime_flags_as_jsonl():
-    src = _source()
-
-    assert "self._diagnostic_log_history = DiagnosticLog()" in src
-    assert "_DIAGNOSTIC_LOG_LIMIT" not in src
-    assert "def _append_diagnostic(self, source, kind, detail):" in src
-    assert '"time_epoch": epoch' in src
-    assert '"source": str(source)' in src
-    assert '"kind": str(kind)' in src
-    assert "self._diagnostic_log_history.export(path)" in src
-    assert '"host_monotonic_ns": time.monotonic_ns()' in src
-
-    assert 'out_dir = str(_DEFAULT_DATA_ROOT / "diagnostic_logs")' in src
-    assert (
-        'out_dir = str(_DEFAULT_DATA_ROOT / "print_test" / "tmp" / "diagnostic_logs")'
-        not in src
-    )
-    assert "diagnostic_log_" in src
-    assert ".jsonl" in src
-    assert "诊断日志已导出" in src
-
-    uart_section = src.split(
-        "    def _on_uart_log(self, line_text):", 1)[1].split(
-        "    def _on_export_diagnostic_log", 1)[0]
-    # Raw UART text is still rendered but no longer fed into the
-    # in-memory diagnostic history; formal logging is whitelist-only.
-    assert 'payload.startswith("EWARN")' in uart_section
-
-    update_ui_section = src.split(
-        "    def _update_ui(self, msg: UiStatus):", 1)[1].split(
-        "    def _on_pause", 1)[0]
-    for token in (
-        'self._update_print_progress(msg)',
-        'self._update_control_buttons(msg.state or "")',
-        'msg.printhead_status_valid',
-        'self._print_test_printhead_status = ps',
-    ):
-        assert token in update_ui_section
+        'col2_layout.addWidget(self._runtime_log_check)')
 
 
 def test_rsi_and_uart_log_boxes_are_dynamically_resized_while_system_status_is_fixed():
