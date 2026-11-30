@@ -3390,7 +3390,6 @@ class _UiStatusWidget(QtWidgets.QWidget):
         self._btn_test_print_fiber.clicked.connect(self._on_print_test_print_fiber)
         self._btn_test_print_composite.clicked.connect(self._on_print_test_print_composite)
         self._btn_test_cut.clicked.connect(self._on_print_test_cut)
-        self._runtime_log_check.toggled.connect(self._on_runtime_log_toggled)
 
         # ======== Launch Control 区域 ========
         launch_box = QtWidgets.QGroupBox("启动")

@@ -24,7 +24,7 @@ def test_runtime_log_checkbox_replaces_manual_diagnostic_export():
     assert 'self._runtime_log_check = QtWidgets.QCheckBox(' in src
     assert '"实时写盘运行日志（下次启动生效）"' in src
     assert 'self._runtime_log_check.setChecked(False)' in src
-    assert 'self._runtime_log_check.toggled.connect(' in src
+    assert 'self._widget._runtime_log_check.toggled.connect(' in src
     assert 'self._on_runtime_log_toggled' in src
     assert 'col2_layout.addWidget(self._runtime_log_check)' in src
 
