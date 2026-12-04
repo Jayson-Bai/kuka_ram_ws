@@ -389,3 +389,111 @@ TEST(LegacyExtrusionWire, ForwardsReturnToZeroAfterCommit)
   ASSERT_TRUE(zero.candidate.has_value());
   EXPECT_EQ(zero.candidate->line, "E 2 2 0\n");
 }
+
+TEST(ResinExtrusionScaler, NeverScalesFiberOrNonResinTools)
+{
+  uart_bridge::ResinExtrusionScaler scaler;
+
+  const auto fiber_1 = scaler.preview(uart_bridge::kFiberToolId, 12.5, 1.8);
+  EXPECT_FALSE(fiber_1.is_resin);
+  EXPECT_DOUBLE_EQ(fiber_1.scaled_e_abs, 12.5);
+  scaler.commit(fiber_1);
+
+  const auto fiber_2 = scaler.preview(uart_bridge::kFiberToolId, 20.0, 0.4);
+  EXPECT_FALSE(fiber_2.is_resin);
+  EXPECT_DOUBLE_EQ(fiber_2.scaled_e_abs, 20.0);
+  scaler.commit(fiber_2);
+
+  const auto tool0 = scaler.preview(0, 5.0, 2.5);
+  EXPECT_FALSE(tool0.is_resin);
+  EXPECT_DOUBLE_EQ(tool0.scaled_e_abs, 5.0);
+}
+
+TEST(ResinExtrusionScaler, ScalesResinIncrementallyWithoutMidPrintStepJump)
+{
+  uart_bridge::ResinExtrusionScaler scaler;
+
+  const auto s1 = scaler.preview(uart_bridge::kResinToolId, 100.0, 1.0);
+  EXPECT_TRUE(s1.is_resin);
+  EXPECT_DOUBLE_EQ(s1.scaled_e_abs, 100.0);
+  scaler.commit(s1);
+
+  // Operator raises resin scale to 1.2 while resin is at 100.0 mm.
+  const auto hold = scaler.preview(uart_bridge::kResinToolId, 100.0, 1.2);
+  EXPECT_DOUBLE_EQ(hold.scaled_e_abs, 100.0);
+  scaler.commit(hold);
+
+  // Only the +0.5 mm increment is scaled by 1.2 (100.0 + 0.6 = 100.6, no +20.6 jump).
+  const auto s2 = scaler.preview(uart_bridge::kResinToolId, 100.5, 1.2);
+  EXPECT_NEAR(s2.scaled_e_abs, 100.6, 1e-12);
+  scaler.commit(s2);
+
+  // Operator lowers resin scale to 0.5; next +2.0 mm increment adds +1.0 mm.
+  const auto s3 = scaler.preview(uart_bridge::kResinToolId, 102.5, 0.5);
+  EXPECT_NEAR(s3.scaled_e_abs, 101.6, 1e-12);
+  scaler.commit(s3);
+
+  // Retraction (-1.0 mm) also scales incrementally without step jump.
+  const auto retract = scaler.preview(uart_bridge::kResinToolId, 101.5, 0.5);
+  EXPECT_NEAR(retract.scaled_e_abs, 101.1, 1e-12);
+  scaler.commit(retract);
+}
+
+TEST(ResinExtrusionScaler, AdjustingScaleDuringFiberDoesNotAffectFiberAndAppliesToNextResin)
+{
+  uart_bridge::ResinExtrusionScaler scaler;
+
+  // Layer 1 resin ends at 50.0 mm with scale 1.0.
+  const auto resin_l1 = scaler.preview(uart_bridge::kResinToolId, 50.0, 1.0);
+  EXPECT_DOUBLE_EQ(resin_l1.scaled_e_abs, 50.0);
+  scaler.commit(resin_l1);
+
+  // Switch to fiber and change UI scale to 1.3 during fiber printing.
+  const auto fiber_a = scaler.preview(uart_bridge::kFiberToolId, 10.0, 1.3);
+  EXPECT_DOUBLE_EQ(fiber_a.scaled_e_abs, 10.0);
+  scaler.commit(fiber_a);
+
+  const auto fiber_b = scaler.preview(uart_bridge::kFiberToolId, 25.0, 1.3);
+  EXPECT_DOUBLE_EQ(fiber_b.scaled_e_abs, 25.0);
+  scaler.commit(fiber_b);
+
+  // Case 1: switch back to resin without reset -> no step jump at 50.0, new +2.0 scaled by 1.3.
+  const auto resin_l2_hold = scaler.preview(uart_bridge::kResinToolId, 50.0, 1.3);
+  EXPECT_DOUBLE_EQ(resin_l2_hold.scaled_e_abs, 50.0);
+  scaler.commit(resin_l2_hold);
+
+  const auto resin_l2_move = scaler.preview(uart_bridge::kResinToolId, 52.0, 1.3);
+  EXPECT_NEAR(resin_l2_move.scaled_e_abs, 52.6, 1e-12);
+  scaler.commit(resin_l2_move);
+
+  // Case 2: after extrude_reset -> starts cleanly from 0.0 with new scale 1.3.
+  scaler.reset();
+  const auto resin_after_reset = scaler.preview(uart_bridge::kResinToolId, 10.0, 1.3);
+  EXPECT_NEAR(resin_after_reset.scaled_e_abs, 13.0, 1e-12);
+}
+
+TEST(ResinExtrusionScaler, UncommittedPreviewAndInvalidInputsDoNotMutateState)
+{
+  uart_bridge::ResinExtrusionScaler scaler;
+
+  const auto first = scaler.preview(uart_bridge::kResinToolId, 10.0, 1.0);
+  scaler.commit(first);
+
+  // Preview without commit (e.g. serial write failure) does not advance state.
+  const auto failed = scaler.preview(uart_bridge::kResinToolId, 12.0, 1.5);
+  EXPECT_NEAR(failed.scaled_e_abs, 13.0, 1e-12);
+
+  // Non-finite raw E or non-positive scale does not corrupt state.
+  const auto nan_raw = scaler.preview(
+    uart_bridge::kResinToolId, std::numeric_limits<double>::quiet_NaN(), 1.5);
+  EXPECT_TRUE(std::isnan(nan_raw.scaled_e_abs));
+  scaler.commit(nan_raw);
+
+  const auto bad_scale = scaler.preview(uart_bridge::kResinToolId, 12.0, 0.0);
+  EXPECT_TRUE(std::isnan(bad_scale.scaled_e_abs));
+  scaler.commit(bad_scale);
+
+  // Subsequent valid step still uses committed baseline (raw=10.0, scaled=10.0).
+  const auto retry = scaler.preview(uart_bridge::kResinToolId, 12.0, 2.0);
+  EXPECT_NEAR(retry.scaled_e_abs, 14.0, 1e-12);
+}

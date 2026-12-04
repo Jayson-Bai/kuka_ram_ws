@@ -445,7 +445,7 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "extrude_scale",
             default_value="1.0",
-            description="UART 挤出倍率（仅影响串口发送的挤出量）。",
+            description="UART 树脂挤出倍率（仅对树脂 tool2 后续增量生效，不影响碳纤维 tool1）。",
         ),
         DeclareLaunchArgument(
             "extrusion_wire_mode",

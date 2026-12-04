@@ -126,6 +126,7 @@ private:
   std::mutex serial_write_mutex_;
   std::mutex extrude_forward_mutex_;
   std::unique_ptr<uart_bridge::ExtrusionForwarder> extrusion_forwarder_;
+  uart_bridge::ResinExtrusionScaler resin_scaler_;
   std::atomic<double> extrude_scale_{1.0};
   std::atomic<bool> paused_{false};
   std::atomic<bool> aborted_{false};
@@ -414,8 +415,14 @@ private:
           publish_ready_state("event_fault:invalid_sync_payload");
           return;
         }
+        double scaled_target_mm = target_mm;
+        if (tool_id == uart_bridge::kResinToolId) {
+          std::lock_guard<std::mutex> flk(extrude_forward_mutex_);
+          scaled_target_mm = resin_scaler_.preview(
+            tool_id, target_mm, extrude_scale_.load()).scaled_e_abs;
+        }
         const int64_t target_um = static_cast<int64_t>(
-          std::llround(target_mm * extrude_scale_.load() * 1000000.0));
+          std::llround(scaled_target_mm * 1000000.0));
         oss << "EV " << wire_request_id << " extrude_sync " << tool_id << " "
             << target_um << " " << timeout_ms << " " << last_cut_wire_id_ << "\n";
         current_event_ = ev;
@@ -469,6 +476,7 @@ private:
   {
     std::lock_guard<std::mutex> lk(extrude_forward_mutex_);
     extrusion_forwarder_->reset();
+    resin_scaler_.reset();
     for (auto & ch : uniform_channels_) {
       ch = UniformChannel{};
     }
@@ -501,8 +509,9 @@ private:
       }
       e_for_line = ch.e_abs;
     }
-    const double scaled = e_for_line * scale;
     std::lock_guard<std::mutex> lk(extrude_forward_mutex_);
+    const auto scale_step = resin_scaler_.preview(hb.tool_id, e_for_line, scale);
+    const double scaled = scale_step.scaled_e_abs;
     const auto prepared = extrusion_forwarder_->prepare(hb.seq_used, hb.tool_id, scaled);
     if (
       prepared.decision == uart_bridge::ExtrusionDecision::RejectNonFinite ||
@@ -520,6 +529,7 @@ private:
     const auto candidate = prepared.candidate.value();
     if (write_line(candidate.line)) {
       extrusion_forwarder_->commit(candidate);
+      resin_scaler_.commit(scale_step);
     }
   }
 

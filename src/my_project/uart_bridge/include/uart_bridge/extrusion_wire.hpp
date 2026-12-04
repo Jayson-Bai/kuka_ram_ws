@@ -8,6 +8,9 @@
 namespace uart_bridge
 {
 
+constexpr int32_t kFiberToolId = 1;
+constexpr int32_t kResinToolId = 2;
+
 enum class ExtrusionWireMode
 {
   CanonicalV1,
@@ -56,6 +59,26 @@ private:
   int32_t last_sent_tool_id_{0};
   int64_t last_sent_canonical_e_nm_{0};
   double last_sent_legacy_e_abs_{0.0};
+};
+
+struct ResinScaleStep
+{
+  bool is_resin{false};
+  double raw_e_abs{0.0};
+  double scaled_e_abs{0.0};
+};
+
+class ResinExtrusionScaler
+{
+public:
+  ResinScaleStep preview(
+    int32_t tool_id, double raw_e_abs, double resin_scale) const noexcept;
+  void commit(const ResinScaleStep & step) noexcept;
+  void reset() noexcept;
+
+private:
+  double last_raw_e_abs_{0.0};
+  double last_scaled_e_abs_{0.0};
 };
 
 }  // namespace uart_bridge

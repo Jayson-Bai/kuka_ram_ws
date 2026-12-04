@@ -34,17 +34,23 @@ def test_heartbeat_keeps_guards_and_commits_only_after_write_success():
     )
 
     assert "paused_.load() || aborted_.load() || has_pending_event()" in heartbeat
-    assert (
-        "hb.extrude_abs * scale" in heartbeat
-        or "e_for_line * scale" in heartbeat
-    )
+    assert "resin_scaler_.preview(hb.tool_id, e_for_line, scale)" in heartbeat
+    assert "hb.extrude_abs * scale" not in heartbeat
+    assert "e_for_line * scale" not in heartbeat
     assert "std::lock_guard<std::mutex> lk(extrude_forward_mutex_)" in heartbeat
     assert "extrusion_forwarder_->prepare" in heartbeat
     assert "write_line(candidate.line)" in heartbeat
     commit_call = "extrusion_forwarder_->commit(candidate);"
+    scaler_commit_call = "resin_scaler_.commit(scale_step);"
     assert heartbeat.count(commit_call) == 1
+    assert heartbeat.count(scaler_commit_call) == 1
     assert heartbeat.index(
         "std::lock_guard<std::mutex> lk(extrude_forward_mutex_)"
+    ) < heartbeat.index(
+        "resin_scaler_.preview(hb.tool_id, e_for_line, scale)"
+    )
+    assert heartbeat.index(
+        "resin_scaler_.preview(hb.tool_id, e_for_line, scale)"
     ) < heartbeat.index(
         "extrusion_forwarder_->prepare"
     )
@@ -56,7 +62,8 @@ def test_heartbeat_keeps_guards_and_commits_only_after_write_success():
     )
     assert re.search(
         r"if\s*\(\s*write_line\(candidate\.line\)\s*\)\s*\{\s*"
-        r"extrusion_forwarder_->commit\(candidate\);\s*\}",
+        r"extrusion_forwarder_->commit\(candidate\);\s*"
+        r"resin_scaler_\.commit\(scale_step\);\s*\}",
         heartbeat,
     )
     assert "static_cast<float>(scaled)" not in heartbeat
@@ -173,6 +180,7 @@ def test_reset_path_delegates_to_pure_forwarder():
 
     assert "std::lock_guard<std::mutex> lk(extrude_forward_mutex_)" in reset
     assert "extrusion_forwarder_->reset()" in reset
+    assert "resin_scaler_.reset()" in reset
 
 
 def test_reset_clears_uniform_channels_alongside_forwarder():
@@ -230,4 +238,16 @@ def test_uniform_feedforward_branch_in_on_heartbeat():
 
     # seq_bound still passes hb.extrude_abs unchanged through e_for_line
     assert "double e_for_line = hb.extrude_abs" in heartbeat
-    assert "e_for_line * scale" in heartbeat
+    assert "resin_scaler_.preview(hb.tool_id, e_for_line, scale)" in heartbeat
+
+
+def test_extrude_sync_only_scales_resin_tool():
+    triggered = _between(
+        _source(),
+        'else if (ev.event_type == "extrude_sync")',
+        "current_event_ = ev;",
+    )
+
+    assert "tool_id == uart_bridge::kResinToolId" in triggered
+    assert "resin_scaler_.preview" in triggered
+    assert "target_mm * extrude_scale_.load()" not in triggered

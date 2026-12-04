@@ -112,7 +112,7 @@ LAUNCH_PARAMS = [
     ("pause_retract_speed_mm_s", "2.0", "暂停树脂回抽速度（mm/s）", "RSI 节点"),
     ("port", "/dev/ttyUSB0", "UART 串口设备路径", "UART 节点"),
     ("baudrate", "115200", "UART 波特率", "UART 节点"),
-    ("extrude_scale", "1.0", "UART 挤出倍率因子", "UART 节点"),
+    ("extrude_scale", "1.0", "UART 树脂挤出倍率因子（仅作用于树脂增量）", "UART 节点"),
     ("dispatch_policy", "seq_bound",
      "挤出派发策略 (seq_bound/uniform_feedforward)", "UART 节点"),
     ("uniform_rate_tool1_mm_per_s", "10.0",
@@ -1759,11 +1759,15 @@ class _UiStatusWidget(QtWidgets.QWidget):
         extrude_inner = QtWidgets.QHBoxLayout(extrude_row_widget)
         extrude_inner.setContentsMargins(0, 0, 0, 0)
         extrude_inner.setSpacing(10)
-        extrude_cur_label = QtWidgets.QLabel("当前挤出倍率")
+        extrude_cur_label = QtWidgets.QLabel("树脂挤出倍率")
         extrude_cur_label.setObjectName("fieldLabel")
+        extrude_cur_label.setToolTip(
+            "仅对树脂（tool2）后续挤出增量生效，不影响碳纤维（tool1），中途调整不会产生绝对量阶跃。"
+        )
         self._extrude_scale_value = QtWidgets.QLabel("1.000")
         self._extrude_scale_value.setObjectName("valueLabel")
         self._extrude_scale_value.setMinimumWidth(value_min_width)
+        self._extrude_scale_value.setToolTip(extrude_cur_label.toolTip())
         extrude_set_label = QtWidgets.QLabel("设置")
         extrude_set_label.setObjectName("fieldLabel")
         self._extrude_scale_input = QtWidgets.QLineEdit()
@@ -6233,7 +6237,7 @@ class MyProjectUiPlugin(Plugin):
                 return
             results = resp.results if resp is not None else []
             if results and all(r.successful for r in results):
-                self._widget.set_extrude_scale(value, "已应用。", "#1b6e3c")
+                self._widget.set_extrude_scale(value, "已应用（仅树脂增量生效）。", "#1b6e3c")
             else:
                 reason = results[0].reason if results else "提交失败"
                 self._widget.set_extrude_scale(value, reason or "提交失败。", "#b42318")

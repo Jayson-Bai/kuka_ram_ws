@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iomanip>
+#include <limits>
 #include <locale>
 #include <sstream>
 #include <stdexcept>
@@ -148,6 +149,41 @@ void ExtrusionForwarder::reset() noexcept
 ExtrusionWireMode ExtrusionForwarder::mode() const noexcept
 {
   return mode_;
+}
+
+ResinScaleStep ResinExtrusionScaler::preview(
+  std::int32_t tool_id, double raw_e_abs, double resin_scale) const noexcept
+{
+  if (tool_id != kResinToolId) {
+    return {false, raw_e_abs, raw_e_abs};
+  }
+  if (!std::isfinite(raw_e_abs)) {
+    return {true, raw_e_abs, raw_e_abs};
+  }
+  if (!std::isfinite(resin_scale) || resin_scale <= 0.0) {
+    return {true, raw_e_abs, std::numeric_limits<double>::quiet_NaN()};
+  }
+  const double delta = raw_e_abs - last_raw_e_abs_;
+  const double next_scaled = last_scaled_e_abs_ + delta * resin_scale;
+  return {true, raw_e_abs, next_scaled};
+}
+
+void ResinExtrusionScaler::commit(const ResinScaleStep & step) noexcept
+{
+  if (!step.is_resin) {
+    return;
+  }
+  if (!std::isfinite(step.raw_e_abs) || !std::isfinite(step.scaled_e_abs)) {
+    return;
+  }
+  last_raw_e_abs_ = step.raw_e_abs;
+  last_scaled_e_abs_ = step.scaled_e_abs;
+}
+
+void ResinExtrusionScaler::reset() noexcept
+{
+  last_raw_e_abs_ = 0.0;
+  last_scaled_e_abs_ = 0.0;
 }
 
 }  // namespace uart_bridge
