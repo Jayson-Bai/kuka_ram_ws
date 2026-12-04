@@ -80,7 +80,10 @@ def test_pause_safety_parameters_are_launch_configurable():
     ):
         assert name in ui
         assert f'LaunchConfiguration("{name}")' in launch
-        assert f'"{name}": {name}' in launch
+        assert (
+            f'"{name}": {name}' in launch
+            or f'"{name}": ParameterValue({name}, value_type=float)' in launch
+        )
         assert 'DeclareLaunchArgument(\n            "' + name + '"' in launch
 
 

@@ -150,6 +150,22 @@ def test_rqt_plugin_startup_and_extrude_scale_callbacks():
 
         assert widget.current_extrude_scale() == pytest.approx(0.85)
         assert widget._extrude_scale_value.text() == "0.850"
+
+        # Pause/resume float launch params must stay float-formatted (never integer strings like "15")
+        plugin._sync_pause_process_parameters()
+        for key in (
+            "resin_retract_length_mm",
+            "resin_retract_speed_mm_s",
+            "resin_prime_length_mm",
+            "resin_prime_speed_mm_s",
+            "prime_settle_s",
+            "cut_lift_mm",
+            "cut_retract_delay_s",
+            "cut_travel_delay_s",
+            "default_feed_mm_s",
+        ):
+            val = plugin._launch_params[key]
+            assert "." in val or "e" in val.lower(), f"{key} formatted as int: {val!r}"
     finally:
         if plugin is not None:
             plugin.shutdown_plugin()

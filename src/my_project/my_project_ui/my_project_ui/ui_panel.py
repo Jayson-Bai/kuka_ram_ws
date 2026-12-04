@@ -6502,7 +6502,7 @@ class MyProjectUiPlugin(Plugin):
         except Exception:
             return
         for name, value in values.items():
-            self._launch_params[name] = f"{float(value):.6g}"
+            self._launch_params[name] = str(float(value))
 
     def _on_runtime_log_toggled(self, checked):
         self._launch_params["runtime_log_enabled"] = "true" if checked else "false"
