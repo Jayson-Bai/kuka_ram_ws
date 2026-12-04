@@ -360,6 +360,8 @@ public:
       RCLCPP_FATAL(get_logger(), "创建套接字失败。");
       throw std::runtime_error("socket");
     }
+    int reuse = 1;
+    setsockopt(sockfd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
     sockaddr_in local{};
     local.sin_family = AF_INET;
     local.sin_port = htons(local_port_);
@@ -402,7 +404,7 @@ private:
       iov.iov_len = BUF_SIZE - 1;
       msghdr mh{};
       mh.msg_name = &remote;
-      mh.msg_namelen = remote_len;
+      mh.msg_namelen = sizeof(remote);
       mh.msg_iov = &iov;
       mh.msg_iovlen = 1;
 
@@ -410,10 +412,52 @@ private:
       if (n <= 0) {continue;}
       remote_len = mh.msg_namelen;
       buf[n] = '\0';
-      std::string recv_str(buf); //数据转字符串
+      std::string recv_str(buf, static_cast<size_t>(n)); //数据转字符串
+
+      const bool have_frame = runtime_log_enabled_;
+      if (fast_first_reply_ && !first_udp_reply_sent_) {
+        const uint64_t rx_mono_ns = have_frame ? runtime_logging::clock_monotonic_ns() : 0;
+        std::string ipoc = extract_ipoc(recv_str);
+        TrajectoryPoint to_send = *last_sent_;
+        std::string reply = build_reply(ipoc, to_send);
+        errno = 0;
+        const ssize_t sent = sendto(
+          sockfd_, reply.c_str(), reply.size(), 0,
+          reinterpret_cast<const sockaddr *>(&remote), remote_len);
+        const int send_err = sent < 0 ? errno : 0;
+        first_udp_reply_sent_ = true;
+        if (have_frame) {
+          runtime_logging::RsiTelemetryFrame frame;
+          frame.rx_index = ++rsi_rx_index_;
+          frame.rx_mono_ns = rx_mono_ns;
+          frame.rx_len = static_cast<uint32_t>(n);
+          frame.rx_truncated = (mh.msg_flags & MSG_TRUNC) != 0;
+          std::memcpy(
+            frame.rx.data(), buf,
+            std::min<size_t>(n, frame.rx.size()));
+          frame.startup_fast_reply = true;
+          frame.state = static_cast<uint8_t>(state_.load());
+          fill_frame_cmd(frame, to_send, false);
+          std::strncpy(
+            frame.ipoc_raw, ipoc.c_str(),
+            runtime_logging::RsiTelemetryFrame::kMaxIpocLen);
+          frame.ipoc_valid = !ipoc.empty() && ipoc != "0";
+          frame.tx_mono_ns = runtime_logging::clock_monotonic_ns();
+          frame.send_errno = send_err;
+          frame.send_ok = sent == static_cast<ssize_t>(reply.size());
+          frame.tx_len = sent > 0 ? static_cast<uint32_t>(sent) : 0;
+          std::memcpy(
+            frame.tx.data(), reply.c_str(),
+            std::min(reply.size(), frame.tx.size()));
+          if (!rsi_ring_->try_push(std::move(frame))) {
+            rsi_dropped_.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+        continue;
+      }
+      first_udp_reply_sent_ = true;
 
       runtime_logging::RsiTelemetryFrame frame;
-      const bool have_frame = runtime_log_enabled_;
       if (have_frame) {
         frame.rx_index = ++rsi_rx_index_;
         frame.rx_mono_ns = runtime_logging::clock_monotonic_ns();
@@ -423,25 +467,6 @@ private:
           frame.rx.data(), buf,
           std::min<size_t>(n, frame.rx.size()));
       }
-
-      if (fast_first_reply_ && !first_udp_reply_sent_) {
-        std::string ipoc = extract_ipoc(recv_str);
-        TrajectoryPoint to_send = *last_sent_;
-        std::string reply = build_reply(ipoc, to_send);
-        if (have_frame) {
-          frame.startup_fast_reply = true;
-          frame.state = static_cast<uint8_t>(state_.load());
-          fill_frame_cmd(frame, to_send, false);
-          std::strncpy(
-            frame.ipoc_raw, ipoc.c_str(),
-            runtime_logging::RsiTelemetryFrame::kMaxIpocLen);
-          frame.ipoc_valid = !ipoc.empty() && ipoc != "0";
-        }
-        send_rsi(reply, remote, remote_len, have_frame ? &frame : nullptr);
-        first_udp_reply_sent_ = true;
-        continue;
-      }
-      first_udp_reply_sent_ = true;
 
       //发布原始xml 字符串消息
       std_msgs::msg::String raw_msg;
