@@ -6233,14 +6233,14 @@ class MyProjectUiPlugin(Plugin):
             try:
                 resp = fut.result()
             except Exception:
-                self._widget.set_extrude_scale(value, "提交失败。", "#b42318")
+                self._widget.set_extrude_status("提交失败。", "#b42318")
                 return
             results = resp.results if resp is not None else []
             if results and all(r.successful for r in results):
                 self._widget.set_extrude_scale(value, "已应用（仅树脂增量生效）。", "#1b6e3c")
             else:
                 reason = results[0].reason if results else "提交失败"
-                self._widget.set_extrude_scale(value, reason or "提交失败。", "#b42318")
+                self._widget.set_extrude_status(reason or "提交失败。", "#b42318")
 
         future.add_done_callback(_done)
 
