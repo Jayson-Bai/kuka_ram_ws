@@ -71,6 +71,7 @@ private:
   uint32_t final_seq_heartbeat_count_{0};
 
   std::atomic<bool> paused_{false};
+  std::atomic<bool> resume_publish_baseline_pending_{false};
   std::atomic<bool> aborted_{false};
   std::atomic<bool> auto_abort_sent_{false};
   std::atomic<bool> print_test_mode_active_{false};
@@ -386,8 +387,15 @@ private:
         backlog_to_report = backlog;
         TrajectoryPoint tp;
         if (queue_manager_->pop_next_traj(tp)) {
-          tp_to_pub = tp;
-          remember_if_final_traj_locked(tp.seq);
+          while (resume_publish_baseline_pending_.load() &&
+            last_seq_used_ && tp.seq <= *last_seq_used_ &&
+            queue_manager_->pop_next_traj(tp)) {}
+          if (!(resume_publish_baseline_pending_.load() &&
+            last_seq_used_ && tp.seq <= *last_seq_used_)) {
+            resume_publish_baseline_pending_.store(false);
+            tp_to_pub = tp;
+            remember_if_final_traj_locked(tp.seq);
+          }
         }
       }
     }
@@ -439,7 +447,7 @@ private:
 
   void check_print_complete(const RsiHeartBeat & msg)
   {
-    if (print_test_mode_active_.load()) {
+    if (print_test_mode_active_.load() || paused_.load()) {
       return;
     }
     std::optional<uint32_t> final_seq;
@@ -521,7 +529,8 @@ private:
   void on_system_command(const std::string & cmd)
   {
     if (cmd == "REQUEST_PAUSE") {
-      RCLCPP_INFO(get_logger(), "center_node收到REQUEST_PAUSE命令，进入PAUSE_REQUESTED等待RSI到达安全暂停点");
+      paused_.store(true);
+      RCLCPP_INFO(get_logger(), "center_node收到REQUEST_PAUSE，立即停止发布并保留队列");
     } else if (cmd == "PAUSE_READY") {
       paused_.store(true);
       RCLCPP_INFO(get_logger(), "center_node收到PAUSE_READY命令，暂停轨迹发布");
@@ -529,6 +538,7 @@ private:
       paused_.store(true);
       RCLCPP_INFO(get_logger(), "center_node收到PAUSE命令，暂停轨迹发布");
     } else if (cmd == "RESUME") {
+      resume_publish_baseline_pending_.store(true);
       paused_.store(false);
       RCLCPP_INFO(get_logger(), "center_node收到RESUME命令，恢复轨迹发布");
     } else if (cmd == "ABORT") {

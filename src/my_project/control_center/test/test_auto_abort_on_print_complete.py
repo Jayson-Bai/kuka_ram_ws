@@ -49,8 +49,8 @@ def test_center_does_not_auto_abort_while_test_mode_is_active():
 
     assert "print_test_mode_active_.store(true)" in reset_block
     assert "print_test_mode_active_.store(true)" in load_block
-    assert "if (print_test_mode_active_.load())" in complete_block
-    assert complete_block.index("if (print_test_mode_active_.load())") < complete_block.index(
+    assert "print_test_mode_active_.load()" in complete_block
+    assert complete_block.index("print_test_mode_active_.load()") < complete_block.index(
         "std::optional<uint32_t> final_seq"
     )
 

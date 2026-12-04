@@ -127,6 +127,15 @@ LAUNCH_PARAMS = [
     ("tool_change_fixed_time_s", "15.0", "实测换头固定耗时（s）", "系统管理器"),
     ("runtime_log_enabled", "false",
      "实时写盘运行日志（下次启动生效）", "运行日志"),
+    ("resin_retract_length_mm", "15.0", "树脂路径回抽长度（mm）", "暂停恢复"),
+    ("resin_retract_speed_mm_s", "30.0", "树脂路径回抽速度（mm/s）", "暂停恢复"),
+    ("resin_prime_length_mm", "18.0", "树脂路径预挤出长度（mm）", "暂停恢复"),
+    ("resin_prime_speed_mm_s", "15.0", "树脂路径预挤出速度（mm/s）", "暂停恢复"),
+    ("prime_settle_s", "0.5", "树脂预挤出稳定时间（s）", "暂停恢复"),
+    ("cut_lift_mm", "20.0", "纤维剪切抬升距离（mm）", "暂停恢复"),
+    ("cut_retract_delay_s", "0.5", "剪切完成到回抽延时（s）", "暂停恢复"),
+    ("cut_travel_delay_s", "1.0", "回抽完成到继续延时（s）", "暂停恢复"),
+    ("default_feed_mm_s", "10.0", "剪切送料速度（mm/s）", "暂停恢复"),
     ("latency_publish_period_ms", "300", "延迟状态发布周期（ms）", "延迟监控"),
     ("latency_history_limit", "5000", "RSI 心跳缓存数量", "延迟监控"),
     ("latency_stats_window_limit", "5000", "延迟统计窗口样本数", "延迟监控"),
@@ -6103,6 +6112,7 @@ class MyProjectUiPlugin(Plugin):
         # Launch state
         self._launch_params = dict(_LAUNCH_DEFAULTS)
         self._launch_params["gcode_path"] = ""
+        self._sync_pause_process_parameters()
         self._widget._launch_params = self._launch_params
         self._launch_process = None
         self._pending_launch = False
@@ -6467,6 +6477,29 @@ class MyProjectUiPlugin(Plugin):
             self._widget._launch_status.setText(
                 "已恢复正常 seq_bound 派发。")
 
+    def _sync_pause_process_parameters(self):
+        widget = self._widget
+        values = {}
+        try:
+            values.update({
+                "resin_retract_length_mm": widget._external_npz_inputs["resin_retract_length_mm"].value(),
+                "resin_retract_speed_mm_s": widget._external_npz_inputs["resin_retract_speed_mm_s"].value(),
+                "resin_prime_length_mm": widget._external_npz_inputs["resin_prime_length_mm"].value(),
+                "resin_prime_speed_mm_s": widget._external_npz_inputs["resin_prime_speed_mm_s"].value(),
+                "prime_settle_s": widget._external_npz_inputs["prime_settle_s"].value(),
+                "default_feed_mm_s": float(widget._planner_inputs["default_feed_mm_s"].text()),
+            })
+            local_values = widget._local_injection_values()
+            values.update({
+                "cut_lift_mm": local_values["cut_lift_mm"],
+                "cut_retract_delay_s": local_values["cut_retract_delay_s"],
+                "cut_travel_delay_s": local_values["cut_travel_delay_s"],
+            })
+        except Exception:
+            return
+        for name, value in values.items():
+            self._launch_params[name] = f"{float(value):.6g}"
+
     def _on_runtime_log_toggled(self, checked):
         self._launch_params["runtime_log_enabled"] = "true" if checked else "false"
         if checked:
@@ -6563,6 +6596,7 @@ class MyProjectUiPlugin(Plugin):
             )
             return
 
+        self._sync_pause_process_parameters()
         self._do_launch(npz_launch_path)
 
     def _do_launch(self, npz_launch_path=None):

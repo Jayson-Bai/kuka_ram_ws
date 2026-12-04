@@ -44,32 +44,27 @@ def test_path_metadata_is_part_of_runtime_trajectory_contract():
     assert 'tp.path_end_flag = row.path_end_flag' in queue
 
 
-def test_rsi_has_staged_pause_states_and_uses_path_end_flag():
+def test_rsi_has_immediate_pause_anchor_and_keeps_cut_nonblocking():
     rsi = _read(RSI)
     assert 'REQUEST_PAUSE' in rsi
-    assert 'PAUSE_ARMED' in rsi
-    assert 'PAUSE_RETRACT' in rsi
-    assert 'PAUSE_LIFT' in rsi
-    assert 'PAUSE_RETURN' in rsi
-    assert 'path_end_flag' in rsi
-    assert 'pause_requested_tool_id_' in rsi
-    assert 'cut' in rsi
+    assert 'capture_after_send' in rsi
+    assert 'bool is_nonblocking_event' in rsi
 
 
 def test_rsi_cut_event_is_nonblocking_and_continues_trajectory_same_cycle():
     rsi = _read(RSI)
     assert "bool is_nonblocking_event" in rsi
-    event_block = rsi.split("if (should_enter_wait(next_seq_))", 1)[1].split("} else if (current_state == State::WAIT)", 1)[0]
+    event_block = rsi.split("if (!capture_after_send && should_enter_wait", 1)[1].split("if (!current_wait_)", 1)[0]
     assert "if (is_nonblocking_event(*current_wait_))" in event_block
     assert "current_wait_.reset();" in event_block
     assert "state_.store(State::WAIT);" in event_block
-    assert "if (!current_wait_)" in event_block
+    assert "if (!current_wait_)" in rsi
 
 
 def test_center_reports_staged_pause_states_but_old_pause_remains_immediate():
     center = _read(CENTER)
     assert 'REQUEST_PAUSE' in center
-    assert 'PAUSE_REQUESTED' in center
+    assert 'paused_.store(true)' in center
     assert 'PAUSE_READY' in center
     assert 'cmd == "PAUSE"' in center
 

@@ -53,6 +53,15 @@ def generate_launch_description():
     pause_lift_speed_mm_s = LaunchConfiguration("pause_lift_speed_mm_s")
     pause_retract_mm = LaunchConfiguration("pause_retract_mm")
     pause_retract_speed_mm_s = LaunchConfiguration("pause_retract_speed_mm_s")
+    resin_retract_length_mm = LaunchConfiguration("resin_retract_length_mm")
+    resin_retract_speed_mm_s = LaunchConfiguration("resin_retract_speed_mm_s")
+    resin_prime_length_mm = LaunchConfiguration("resin_prime_length_mm")
+    resin_prime_speed_mm_s = LaunchConfiguration("resin_prime_speed_mm_s")
+    prime_settle_s = LaunchConfiguration("prime_settle_s")
+    cut_lift_mm = LaunchConfiguration("cut_lift_mm")
+    cut_retract_delay_s = LaunchConfiguration("cut_retract_delay_s")
+    cut_travel_delay_s = LaunchConfiguration("cut_travel_delay_s")
+    default_feed_mm_s = LaunchConfiguration("default_feed_mm_s")
     fast_first_reply = LaunchConfiguration("fast_first_reply")
 
     # UART node params
@@ -99,6 +108,15 @@ def generate_launch_description():
             "pause_lift_speed_mm_s": pause_lift_speed_mm_s,
             "pause_retract_mm": pause_retract_mm,
             "pause_retract_speed_mm_s": pause_retract_speed_mm_s,
+            "resin_retract_length_mm": resin_retract_length_mm,
+            "resin_retract_speed_mm_s": resin_retract_speed_mm_s,
+            "resin_prime_length_mm": resin_prime_length_mm,
+            "resin_prime_speed_mm_s": resin_prime_speed_mm_s,
+            "prime_settle_s": prime_settle_s,
+            "cut_lift_mm": cut_lift_mm,
+            "cut_retract_delay_s": cut_retract_delay_s,
+            "cut_travel_delay_s": cut_travel_delay_s,
+            "default_feed_mm_s": default_feed_mm_s,
             "fast_first_reply": fast_first_reply,
             "run_id": run_id,
             "runtime_log_enabled": runtime_log_enabled,
@@ -473,6 +491,51 @@ def generate_launch_description():
             "pause_retract_mm",
             default_value="2.0",
             description="暂停树脂回抽距离（mm）。",
+        ),
+        DeclareLaunchArgument(
+            "resin_retract_length_mm",
+            default_value="15.0",
+            description="Pause/resume process parameter shared with the rqt task settings.",
+        ),
+        DeclareLaunchArgument(
+            "resin_retract_speed_mm_s",
+            default_value="30.0",
+            description="Pause/resume process parameter shared with the rqt task settings.",
+        ),
+        DeclareLaunchArgument(
+            "resin_prime_length_mm",
+            default_value="18.0",
+            description="Pause/resume process parameter shared with the rqt task settings.",
+        ),
+        DeclareLaunchArgument(
+            "resin_prime_speed_mm_s",
+            default_value="15.0",
+            description="Pause/resume process parameter shared with the rqt task settings.",
+        ),
+        DeclareLaunchArgument(
+            "prime_settle_s",
+            default_value="0.5",
+            description="Pause/resume process parameter shared with the rqt task settings.",
+        ),
+        DeclareLaunchArgument(
+            "cut_lift_mm",
+            default_value="20.0",
+            description="Pause/resume process parameter shared with the rqt task settings.",
+        ),
+        DeclareLaunchArgument(
+            "cut_retract_delay_s",
+            default_value="0.5",
+            description="Pause/resume process parameter shared with the rqt task settings.",
+        ),
+        DeclareLaunchArgument(
+            "cut_travel_delay_s",
+            default_value="1.0",
+            description="Pause/resume process parameter shared with the rqt task settings.",
+        ),
+        DeclareLaunchArgument(
+            "default_feed_mm_s",
+            default_value="10.0",
+            description="Pause/resume process parameter shared with the rqt task settings.",
         ),
         DeclareLaunchArgument(
             "pause_retract_speed_mm_s",

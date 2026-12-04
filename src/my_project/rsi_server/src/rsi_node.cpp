@@ -77,7 +77,10 @@ std::string make_producer_epoch()
 class RSINode : public rclcpp::Node
 {
 private:
-  enum class State {RUN, WAIT, PAUSE, PAUSE_ARMED, PAUSE_RETRACT, PAUSE_LIFT, PAUSE_HOLD, PAUSE_RETURN, ABORT}; //状态机
+  enum class State {
+    RUN, WAIT, PAUSE, PAUSE_ARMED, PAUSE_SETTLE,
+    PAUSE_RESIN_LIFT_RETRACT, PAUSE_RESIN_PRIME, PAUSE_FIBER_CUT,
+    PAUSE_HOLD, PAUSE_RETURN, PAUSE_EXTRUDE_REALIGN, ABORT};
 
   //订阅
   rclcpp::Subscription<TrajectoryPoint>::SharedPtr traj_sub_; //轨迹点
@@ -124,20 +127,35 @@ private:
   std::atomic<State> pre_pause_state_{State::WAIT}; //暂停前的状态，用于RESUME恢复
   std::optional<PlannedEvent> current_wait_;//当前事件
   std::atomic<bool> pause_request_active_{false};
-  bool pause_cut_seen_{false};
-  int pause_requested_tool_id_{0};
-  uint32_t pause_requested_path_id_{0};
-  TrajectoryPoint pause_resume_pose_;
-  bool pause_resume_pose_valid_{false};
+  std::atomic<bool> pause_anchor_pending_{false};
+  TrajectoryPoint pause_anchor_;
+  bool pause_anchor_valid_{false};
+  int pause_settle_remaining_{0};
+  int pause_lift_remaining_{0};
+  int pause_retract_remaining_{0};
+  int pause_prime_remaining_{0};
+  int pause_settle_wait_remaining_{0};
+  int pause_return_remaining_{0};
+  int pause_realign_remaining_{0};
+  int pause_cut_stage_{0};
+  int pause_cut_stage_remaining_{0};
+  int pause_cut_sync_target_{0};
+  uint32_t pause_event_seq_{0};
+  double resin_retract_length_mm_{15.0};
+  double resin_retract_speed_mm_s_{30.0};
+  double resin_prime_length_mm_{18.0};
+  double resin_prime_speed_mm_s_{15.0};
+  double prime_settle_s_{0.5};
+  double cut_lift_mm_{20.0};
+  double cut_retract_delay_s_{0.5};
+  double cut_travel_delay_s_{1.0};
+  double default_feed_mm_s_{10.0};
   double pause_safe_lift_mm_{20.0};
   double pause_lift_speed_mm_s_{10.0};
   double pause_retract_mm_{2.0};
   double pause_retract_speed_mm_s_{2.0};
   double pause_lift_step_mm_{0.0};
   double pause_retract_step_mm_{0.0};
-  std::atomic<int> pause_retract_remaining_{0};
-  std::atomic<int> pause_lift_remaining_{0};
-  std::atomic<int> pause_return_remaining_{0};
 
   //ABORT Z轴抬升
   double abort_lift_mm_{100.0}; //抬升距离(mm)
@@ -191,6 +209,15 @@ public:
     pause_lift_speed_mm_s_ = declare_parameter<double>("pause_lift_speed_mm_s", 10.0);
     pause_retract_mm_ = declare_parameter<double>("pause_retract_mm", 2.0);
     pause_retract_speed_mm_s_ = declare_parameter<double>("pause_retract_speed_mm_s", 2.0);
+    resin_retract_length_mm_ = declare_parameter<double>("resin_retract_length_mm", 15.0);
+    resin_retract_speed_mm_s_ = declare_parameter<double>("resin_retract_speed_mm_s", 30.0);
+    resin_prime_length_mm_ = declare_parameter<double>("resin_prime_length_mm", 18.0);
+    resin_prime_speed_mm_s_ = declare_parameter<double>("resin_prime_speed_mm_s", 15.0);
+    prime_settle_s_ = declare_parameter<double>("prime_settle_s", 0.5);
+    cut_lift_mm_ = declare_parameter<double>("cut_lift_mm", 20.0);
+    cut_retract_delay_s_ = declare_parameter<double>("cut_retract_delay_s", 0.5);
+    cut_travel_delay_s_ = declare_parameter<double>("cut_travel_delay_s", 1.0);
+    default_feed_mm_s_ = declare_parameter<double>("default_feed_mm_s", 10.0);
     fast_first_reply_ = declare_parameter<bool>("fast_first_reply", true);  //仅首个KUKA包快速回包，不推进挤出链路
 
     // ---- RSI telemetry parameters ----
@@ -449,13 +476,11 @@ private:
 
       //状态机 严格对齐seq
       if (current_state == State::RUN || current_state == State::PAUSE_ARMED) {
-        if (should_enter_wait(next_seq_)) { //事件触发了等待:判断trigger_seq是否到达当前traj序号
+        const bool capture_after_send = pause_anchor_pending_.load() && static_cast<bool>(last_sent_);
+        if (!capture_after_send && should_enter_wait(next_seq_)) {
           current_wait_ = pop_next_event();
           if (current_wait_) {
             triggered_event_pub_->publish(*current_wait_);
-            if (pause_request_active_.load() && current_wait_->event_type == "cut") {
-              pause_cut_seen_ = true;
-            }
             last_event_seq_triggered_ = current_wait_->trigger_seq;
             if (is_nonblocking_event(*current_wait_)) {
               current_wait_.reset();
@@ -479,9 +504,6 @@ private:
               last_sent_ = to_send;
               ++next_seq_;
               resync_sent_ = false;
-              if (current_state == State::PAUSE_ARMED && should_enter_staged_pause(to_send)) {
-                begin_staged_pause(to_send);
-              }
             } else { //队头比期望快
               if ((last_event_seq_triggered_ && *last_event_seq_triggered_ == next_seq_) ||
                 has_event_between(next_seq_, tp->seq) ||
@@ -493,9 +515,6 @@ private:
                 last_sent_ = to_send;
                 ++next_seq_;
                 resync_sent_ = false;
-                if (current_state == State::PAUSE_ARMED && should_enter_staged_pause(to_send)) {
-                  begin_staged_pause(to_send);
-                }
               } else {
                 RCLCPP_WARN_THROTTLE(
                   get_logger(),
@@ -524,6 +543,9 @@ private:
           }
           //队列空则继续last_sent_
         }
+        if (capture_after_send) {
+          capture_pause_anchor(to_send);
+        }
       } else if (current_state == State::WAIT) {
         if (is_wait_cleared()) { // UART当前事件就绪后解除等待
           state_.store(pause_request_active_.load() ? State::PAUSE_ARMED : State::RUN);
@@ -532,44 +554,92 @@ private:
         // WAIT期间始终重发 last_sent_
       } else if (current_state == State::PAUSE) {
         // PAUSE期间始终重发 last_sent_（冻结帧），保持KUKA存活
-      } else if (current_state == State::PAUSE_RETRACT) {
-        to_send = *last_sent_;
-        if (pause_retract_remaining_.load() > 0) {
-          to_send.e -= pause_retract_step_mm_;
-          last_sent_ = to_send;
-          pause_retract_remaining_.fetch_sub(1);
+      } else if (current_state == State::PAUSE_SETTLE) {
+        if (pause_settle_remaining_ > 0) {
+          --pause_settle_remaining_;
+        } else if (pause_anchor_.tool_id == 1) {
+          begin_fiber_pause_cut();
         } else {
-          state_.store(State::PAUSE_LIFT);
+          begin_resin_pause_motion();
         }
-      } else if (current_state == State::PAUSE_LIFT) {
+      } else if (current_state == State::PAUSE_RESIN_LIFT_RETRACT) {
         to_send = *last_sent_;
-        if (pause_lift_remaining_.load() > 0) {
-          to_send.z += pause_lift_step_mm_;
-          last_sent_ = to_send;
-          pause_lift_remaining_.fetch_sub(1);
-        } else {
+        if (pause_lift_remaining_ > 0) {
+          const double target_z = pause_anchor_.z + pause_safe_lift_mm_;
+          to_send.z = std::min(to_send.z + pause_lift_step_mm_, target_z);
+          --pause_lift_remaining_;
+        }
+        if (pause_retract_remaining_ > 0) {
+          const double target_e = pause_anchor_.e - resin_retract_length_mm_;
+          to_send.e = std::max(to_send.e - pause_retract_step_mm_, target_e);
+          --pause_retract_remaining_;
+        }
+        last_sent_ = to_send;
+        if (pause_lift_remaining_ == 0 && pause_retract_remaining_ == 0) {
           publish_system_command("PAUSE_READY");
           state_.store(State::PAUSE_HOLD);
         }
+      } else if (current_state == State::PAUSE_FIBER_CUT) {
+        if (current_wait_ && !is_wait_cleared()) {
+          to_send = *last_sent_;
+        } else {
+          if (current_wait_) {
+            current_wait_.reset();
+          }
+          to_send = advance_fiber_pause_cut(*last_sent_);
+          last_sent_ = to_send;
+        }
       } else if (current_state == State::PAUSE_HOLD) {
-        // 安全高度保活，不推进seq。
       } else if (current_state == State::PAUSE_RETURN) {
         to_send = *last_sent_;
-        if (pause_return_remaining_.load() > 0 && pause_resume_pose_valid_) {
-          to_send.z -= pause_lift_step_mm_;
-          if (to_send.z < pause_resume_pose_.z) {
-            to_send.z = pause_resume_pose_.z;
+        if (pause_return_remaining_ > 0 && pause_anchor_valid_) {
+          const double return_step = pause_anchor_.tool_id == 1 ?
+            std::max(default_feed_mm_s_, 1e-9) * 0.004 : pause_lift_step_mm_;
+          to_send.z -= return_step;
+          if (to_send.z < pause_anchor_.z) {
+            to_send.z = pause_anchor_.z;
           }
+          --pause_return_remaining_;
           last_sent_ = to_send;
-          pause_return_remaining_.fetch_sub(1);
-        } else if (pause_resume_pose_valid_) {
-          last_sent_ = pause_resume_pose_;
-          to_send = pause_resume_pose_;
+        } else if (pause_anchor_.tool_id == 2) {
+          begin_resin_prime();
+        } else {
+          begin_extrude_realign();
+        }
+      } else if (current_state == State::PAUSE_RESIN_PRIME) {
+        to_send = *last_sent_;
+        if (pause_prime_remaining_ > 0) {
+          const double prime_step = resin_prime_speed_mm_s_ * 0.004;
+          const double target_e = pause_anchor_.e - resin_retract_length_mm_ +
+            resin_prime_length_mm_;
+          to_send.e = std::min(to_send.e + prime_step, target_e);
+          --pause_prime_remaining_;
+        } else if (pause_settle_wait_remaining_ > 0) {
+          --pause_settle_wait_remaining_;
+        }
+        last_sent_ = to_send;
+        if (pause_prime_remaining_ == 0 && pause_settle_wait_remaining_ == 0) {
+          begin_extrude_realign();
+        }
+      } else if (current_state == State::PAUSE_EXTRUDE_REALIGN) {
+        to_send = *last_sent_;
+        if (current_wait_ && !is_wait_cleared()) {
+        } else if (pause_realign_remaining_ > 0) {
+          if (current_wait_) {
+            current_wait_.reset();
+          }
+          --pause_realign_remaining_;
+          last_sent_ = to_send;
+        } else if (pause_anchor_valid_) {
+          to_send = pause_anchor_;
+          last_sent_ = to_send;
+          pause_anchor_valid_ = false;
           pause_request_active_.store(false);
-          pause_cut_seen_ = false;
+          pause_anchor_pending_.store(false);
           state_.store(State::RUN);
         } else {
           pause_request_active_.store(false);
+          pause_anchor_pending_.store(false);
           state_.store(State::RUN);
         }
       } else if (current_state == State::ABORT) {
@@ -914,81 +984,176 @@ private:
     system_cmd_pub_->publish(msg);
   }
 
-  bool should_enter_staged_pause(const TrajectoryPoint & tp)
+  void capture_pause_anchor(const TrajectoryPoint & tp)
   {
-    if (!pause_request_active_.load() || !tp.path_end_flag) {
-      return false;
-    }
-    if (pause_requested_path_id_ != 0 && tp.path_id != pause_requested_path_id_) {
-      return false;
-    }
-    if (pause_requested_tool_id_ == 2) {
-      return true;
-    }
-    if (pause_requested_tool_id_ == 1) {
-      return pause_cut_seen_;
-    }
-    return true;
+    pause_anchor_ = tp;
+    pause_anchor_valid_ = true;
+    pause_anchor_pending_.store(false);
+    pause_settle_remaining_ = static_cast<int>(std::ceil(0.050 / 0.004));
+    state_.store(State::PAUSE_SETTLE);
   }
 
-  void begin_staged_pause(const TrajectoryPoint & tp)
+  int frames_for(double distance_mm, double speed_mm_s) const
   {
-    pause_resume_pose_ = tp;
-    pause_resume_pose_valid_ = true;
-    int retract_frames = pause_retract_step_mm_ > 1e-9 ?
-      static_cast<int>(std::ceil(pause_retract_mm_ / pause_retract_step_mm_)) : 0;
-    int lift_frames = pause_lift_step_mm_ > 1e-9 ?
-      static_cast<int>(std::ceil(pause_safe_lift_mm_ / pause_lift_step_mm_)) : 0;
-    pause_retract_remaining_.store(retract_frames);
-    pause_lift_remaining_.store(lift_frames);
-    pause_return_remaining_.store(lift_frames);
-    if (retract_frames > 0) {
-      state_.store(State::PAUSE_RETRACT);
-    } else if (lift_frames > 0) {
-      state_.store(State::PAUSE_LIFT);
-    } else {
-      publish_system_command("PAUSE_READY");
-      state_.store(State::PAUSE_HOLD);
+    if (!(distance_mm > 0.0) || !(speed_mm_s > 0.0)) {
+      return 0;
     }
+    return static_cast<int>(std::ceil(distance_mm / (speed_mm_s * 0.004)));
+  }
+
+  void publish_pause_event(const std::string & type, const std::string & payload)
+  {
+    PlannedEvent ev;
+    ev.event_type = type;
+    ev.payload = payload;
+    ev.trigger_seq = pause_event_seq_;
+    triggered_event_pub_->publish(ev);
+  }
+
+  void begin_resin_pause_motion()
+  {
+    pause_lift_remaining_ = frames_for(pause_safe_lift_mm_, pause_lift_speed_mm_s_);
+    pause_retract_remaining_ = frames_for(
+      resin_retract_length_mm_, resin_retract_speed_mm_s_);
+    pause_retract_step_mm_ = resin_retract_speed_mm_s_ * 0.004;
+    state_.store(State::PAUSE_RESIN_LIFT_RETRACT);
+  }
+
+  void begin_resin_prime()
+  {
+    pause_prime_remaining_ = frames_for(
+      resin_prime_length_mm_, resin_prime_speed_mm_s_);
+    pause_settle_wait_remaining_ = static_cast<int>(
+      std::ceil(std::max(0.0, prime_settle_s_) / 0.004));
+    state_.store(State::PAUSE_RESIN_PRIME);
+  }
+
+  void begin_fiber_pause_cut()
+  {
+    pause_cut_stage_ = 0;
+    pause_cut_stage_remaining_ = 1;
+    pause_cut_sync_target_ = 1;
+    publish_pause_event("extrude_reset", "1");
+    state_.store(State::PAUSE_FIBER_CUT);
+  }
+
+  TrajectoryPoint advance_fiber_pause_cut(TrajectoryPoint tp)
+  {
+    const double feed = std::max(default_feed_mm_s_, 1e-9);
+    const double lift_step = feed * 0.004;
+    if (pause_cut_stage_ == 0) {
+      if (pause_cut_stage_remaining_ > 0) {
+        --pause_cut_stage_remaining_;
+      } else {
+        publish_pause_event("cut", "1 sync_v1:2");
+        pause_cut_stage_ = 1;
+        pause_cut_stage_remaining_ = frames_for(cut_lift_mm_, feed);
+      }
+    } else if (pause_cut_stage_ == 1) {
+      if (pause_cut_stage_remaining_ > 0) {
+        const double target_z = pause_anchor_.z + cut_lift_mm_;
+        const double target_e = cut_lift_mm_;
+        tp.z = std::min(tp.z + lift_step, target_z);
+        tp.e = std::min(tp.e + lift_step, target_e);
+        --pause_cut_stage_remaining_;
+      } else {
+        current_wait_ = PlannedEvent();
+        current_wait_->event_type = "extrude_sync";
+        current_wait_->trigger_seq = pause_event_seq_;
+        publish_pause_event(
+          "extrude_sync", "1 " + std::to_string(cut_lift_mm_) + " 30000");
+        pause_cut_stage_ = 2;
+        pause_cut_stage_remaining_ = frames_for(cut_retract_delay_s_ * feed, feed);
+      }
+    } else if (pause_cut_stage_ == 2) {
+      if (pause_cut_stage_remaining_ > 0) {
+        --pause_cut_stage_remaining_;
+      } else {
+        tp.e = 0.0;
+        publish_pause_event("extrude_reset", "1");
+        pause_cut_stage_ = 3;
+        pause_cut_stage_remaining_ = frames_for(cut_lift_mm_, feed);
+      }
+    } else if (pause_cut_stage_ == 3) {
+      if (pause_cut_stage_remaining_ > 0) {
+        tp.e = std::max(tp.e - lift_step, -cut_lift_mm_);
+        --pause_cut_stage_remaining_;
+      } else {
+        current_wait_ = PlannedEvent();
+        current_wait_->event_type = "extrude_sync";
+        current_wait_->trigger_seq = pause_event_seq_;
+        publish_pause_event(
+          "extrude_sync", "1 " + std::to_string(-cut_lift_mm_) + " 30000");
+        pause_cut_stage_ = 4;
+        pause_cut_stage_remaining_ = frames_for(cut_travel_delay_s_ * feed, feed);
+      }
+    } else if (pause_cut_stage_ == 4) {
+      if (pause_cut_stage_remaining_ > 0) {
+        --pause_cut_stage_remaining_;
+      } else {
+        publish_system_command("PAUSE_READY");
+        state_.store(State::PAUSE_HOLD);
+      }
+    }
+    return tp;
+  }
+
+  void begin_extrude_realign()
+  {
+    current_wait_ = PlannedEvent();
+    current_wait_->event_type = "extrude_reset";
+    current_wait_->trigger_seq = pause_event_seq_;
+    publish_pause_event(
+      "extrude_reset", std::to_string(pause_anchor_.tool_id));
+    pause_realign_remaining_ = 1;
+    state_.store(State::PAUSE_EXTRUDE_REALIGN);
+  }
+
+  void begin_pause_return()
+  {
+    const double lift = std::abs(last_sent_->z - pause_anchor_.z);
+    pause_return_remaining_ = frames_for(lift, pause_lift_speed_mm_s_);
+    state_.store(State::PAUSE_RETURN);
   }
 
   void on_system_command(const std::string & cmd)
   {
     if (cmd == "REQUEST_PAUSE") {
       State cur = state_.load();
-      if (cur == State::ABORT || cur == State::PAUSE || cur == State::PAUSE_ARMED ||
-        cur == State::PAUSE_RETRACT || cur == State::PAUSE_LIFT || cur == State::PAUSE_HOLD ||
-        cur == State::PAUSE_RETURN) {
+      if (cur == State::ABORT || pause_request_active_.load() ||
+        cur == State::PAUSE_SETTLE || cur == State::PAUSE_RESIN_LIFT_RETRACT ||
+        cur == State::PAUSE_RESIN_PRIME || cur == State::PAUSE_FIBER_CUT ||
+        cur == State::PAUSE_HOLD || cur == State::PAUSE_RETURN ||
+        cur == State::PAUSE_EXTRUDE_REALIGN) {
         return;
       }
       pause_request_active_.store(true);
-      pause_cut_seen_ = false;
-      pause_requested_tool_id_ = last_sent_ ? last_sent_->tool_id : 0;
-      pause_requested_path_id_ = last_sent_ ? last_sent_->path_id : 0;
+      pause_anchor_pending_.store(true);
       pre_pause_state_.store(cur);
-      state_.store(cur == State::WAIT ? State::WAIT : State::PAUSE_ARMED);
-      RCLCPP_INFO(get_logger(), "RSI收到REQUEST_PAUSE命令，等待当前路径安全收尾");
+      if (cur != State::WAIT) {
+        state_.store(State::PAUSE_ARMED);
+      }
+      RCLCPP_INFO(get_logger(), "RSI收到REQUEST_PAUSE，当前周期后锁定实际发送帧");
     } else if (cmd == "PAUSE") {
       State cur = state_.load();
       if (cur == State::PAUSE || cur == State::ABORT) {
-        return;                                                // 已暂停或已终止
+        return;
       }
-      pre_pause_state_.store(cur); // 记住暂停前的状态
+      pre_pause_state_.store(cur);
       state_.store(State::PAUSE);
       RCLCPP_INFO(get_logger(), "RSI收到PAUSE命令，冻结轨迹推进");
     } else if (cmd == "RESUME") {
       State cur = state_.load();
-      if (cur == State::PAUSE_HOLD) {
-        state_.store(State::PAUSE_RETURN);
-      } else if (cur == State::PAUSE || cur == State::PAUSE_ARMED || cur == State::PAUSE_RETRACT ||
-        cur == State::PAUSE_LIFT) {
+      if (cur == State::PAUSE_HOLD && pause_anchor_valid_) {
+        begin_pause_return();
+      } else if (cur == State::PAUSE || cur == State::PAUSE_ARMED) {
         pause_request_active_.store(false);
-        pause_cut_seen_ = false;
+        pause_anchor_pending_.store(false);
         state_.store(pre_pause_state_.load());
       } else {
         return;
       }
-      RCLCPP_INFO(get_logger(), "RSI收到RESUME命令，恢复轨迹推进");
+      RCLCPP_INFO(get_logger(), "RSI收到RESUME命令，按暂停锚点恢复");
     } else if (cmd == "ABORT") {
       if (state_.load() == State::ABORT) {
         return;                                   // 已在终止流程
