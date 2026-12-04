@@ -24,6 +24,11 @@ KIND_WHITELIST = {
                 "mcu_robot_delay_ms", "robot_match_error_mm"},
     "event": {"event_type", "event_stage"},
     "e_tx": {"last_extrude_abs"},
+    "dispatch": {
+        "policy", "seq_used", "move_type",
+        "v_tcp_raw_mm_s", "v_tcp_filt_mm_s", "v_tcp_eff_mm_s",
+        "extrude_abs_plan", "extrude_abs_sent",
+    },
 }
 
 EXPECTED_KIND_PERIODS_MS = {

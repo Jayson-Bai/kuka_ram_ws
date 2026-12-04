@@ -13,7 +13,12 @@ find_package(my_project_interfaces REQUIRED)
 find_package(Boost REQUIRED COMPONENTS system)
 find_package(runtime_logging_core REQUIRED)
 
-add_library(uart_extrusion_wire STATIC src/extrusion_wire.cpp)
+add_library(
+  uart_extrusion_wire STATIC
+  src/extrusion_wire.cpp
+  src/speed_adaptive.cpp
+  src/uniform_feedforward.cpp
+)
 target_include_directories(uart_extrusion_wire PUBLIC include)
 target_compile_features(uart_extrusion_wire PUBLIC cxx_std_17)
 
@@ -38,6 +43,10 @@ if(BUILD_TESTING)
 
   ament_add_gtest(test_extrusion_wire test/test_extrusion_wire.cpp)
   target_link_libraries(test_extrusion_wire uart_extrusion_wire)
+  ament_add_gtest(test_speed_adaptive test/test_speed_adaptive.cpp)
+  target_link_libraries(test_speed_adaptive uart_extrusion_wire)
+  ament_add_gtest(test_uniform_feedforward test/test_uniform_feedforward.cpp)
+  target_link_libraries(test_uniform_feedforward uart_extrusion_wire)
   ament_add_pytest_test(
     test_extrude_reset_handshake
     test/test_extrude_reset_handshake.py

@@ -143,4 +143,44 @@ TEST(Whitelist, KindNames)
 {
   EXPECT_STREQ(record_kind_name(RecordKind::kLatency), "latency");
   EXPECT_STREQ(record_kind_name(RecordKind::kETx), "e_tx");
+  EXPECT_STREQ(record_kind_name(RecordKind::kDispatch), "dispatch");
+}
+
+TEST(Whitelist, DispatchRecord)
+{
+  Whitelist wl;
+  CaptureRecord rec;
+  rec.direction = Direction::kTx;
+  rec.type = CaptureType::kDispatch;
+  rec.host_mono_ns = 987654321;
+  rec.capture_seq = 12;
+  rec.dispatch.policy = "speed_adaptive";
+  rec.dispatch.seq_used = 18594;
+  rec.dispatch.tool_id = 2;
+  rec.dispatch.move_type = 3;
+  rec.dispatch.v_tcp_raw_mm_s = 9.261;
+  rec.dispatch.v_tcp_filt_mm_s = 9.814;
+  rec.dispatch.v_tcp_eff_mm_s = 9.814;
+  rec.dispatch.extrude_abs_plan = 190.733246;
+  rec.dispatch.extrude_abs_sent = 190.698412;
+
+  auto recs = wl.project(rec, 42);
+  ASSERT_EQ(recs.size(), 1u);
+  EXPECT_EQ(recs[0].kind, RecordKind::kDispatch);
+  EXPECT_TRUE(recs[0].valid);
+  EXPECT_EQ(recs[0].record_seq, 42u);
+  ASSERT_TRUE(recs[0].tool_id.has_value());
+  EXPECT_EQ(recs[0].tool_id.value(), 2);
+  EXPECT_EQ(recs[0].fields.size(), 8u);
+
+  const std::string j = encode_record_json(recs[0], "run-sa", "uart_node", 1);
+  EXPECT_NE(j.find("\"kind\":\"dispatch\""), std::string::npos);
+  EXPECT_NE(j.find("\"policy\":\"speed_adaptive\""), std::string::npos);
+  EXPECT_NE(j.find("\"seq_used\":18594"), std::string::npos);
+  EXPECT_NE(j.find("\"move_type\":3"), std::string::npos);
+  EXPECT_NE(j.find("\"v_tcp_raw_mm_s\":9.261"), std::string::npos);
+  EXPECT_NE(j.find("\"v_tcp_filt_mm_s\":9.814"), std::string::npos);
+  EXPECT_NE(j.find("\"v_tcp_eff_mm_s\":9.814"), std::string::npos);
+  EXPECT_NE(j.find("\"extrude_abs_plan\":190.733246"), std::string::npos);
+  EXPECT_NE(j.find("\"extrude_abs_sent\":190.698412"), std::string::npos);
 }

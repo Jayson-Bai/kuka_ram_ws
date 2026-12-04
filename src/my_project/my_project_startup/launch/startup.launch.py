@@ -91,6 +91,15 @@ def generate_launch_description():
     dispatch_policy = LaunchConfiguration("dispatch_policy")
     uniform_rate_tool1_mm_per_s = LaunchConfiguration("uniform_rate_tool1_mm_per_s")
     uniform_rate_tool2_mm_per_s = LaunchConfiguration("uniform_rate_tool2_mm_per_s")
+    speed_adaptive_rho_tool1 = LaunchConfiguration("speed_adaptive_rho_tool1")
+    speed_adaptive_rho_tool2 = LaunchConfiguration("speed_adaptive_rho_tool2")
+    speed_adaptive_filter_mode = LaunchConfiguration("speed_adaptive_filter_mode")
+    speed_adaptive_ema_alpha = LaunchConfiguration("speed_adaptive_ema_alpha")
+    speed_adaptive_deadband_mm_s = LaunchConfiguration("speed_adaptive_deadband_mm_s")
+    speed_adaptive_max_v_mm_s = LaunchConfiguration("speed_adaptive_max_v_mm_s")
+    speed_adaptive_dt_max_s = LaunchConfiguration("speed_adaptive_dt_max_s")
+    speed_adaptive_stationary_e_mode = LaunchConfiguration(
+        "speed_adaptive_stationary_e_mode")
 
     rsi_node = Node(
         package="rsi_server",
@@ -138,6 +147,22 @@ def generate_launch_description():
             "dispatch_policy": dispatch_policy,
             "uniform_rate_tool1_mm_per_s": uniform_rate_tool1_mm_per_s,
             "uniform_rate_tool2_mm_per_s": uniform_rate_tool2_mm_per_s,
+            "speed_adaptive_rho_tool1": ParameterValue(
+                speed_adaptive_rho_tool1, value_type=float),
+            "speed_adaptive_rho_tool2": ParameterValue(
+                speed_adaptive_rho_tool2, value_type=float),
+            "speed_adaptive_filter_mode": ParameterValue(
+                speed_adaptive_filter_mode, value_type=str),
+            "speed_adaptive_ema_alpha": ParameterValue(
+                speed_adaptive_ema_alpha, value_type=float),
+            "speed_adaptive_deadband_mm_s": ParameterValue(
+                speed_adaptive_deadband_mm_s, value_type=float),
+            "speed_adaptive_max_v_mm_s": ParameterValue(
+                speed_adaptive_max_v_mm_s, value_type=float),
+            "speed_adaptive_dt_max_s": ParameterValue(
+                speed_adaptive_dt_max_s, value_type=float),
+            "speed_adaptive_stationary_e_mode": ParameterValue(
+                speed_adaptive_stationary_e_mode, value_type=str),
             "run_id": run_id,
             "runtime_log_enabled": runtime_log_enabled,
             "runtime_log_socket": runtime_log_socket,
@@ -455,7 +480,7 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "dispatch_policy",
             default_value="seq_bound",
-            description="挤出派发策略: seq_bound/uniform_feedforward，默认 seq_bound。",
+            description="挤出派发策略: seq_bound/uniform_feedforward/speed_adaptive，默认 seq_bound。",
         ),
         DeclareLaunchArgument(
             "uniform_rate_tool1_mm_per_s",
@@ -466,6 +491,46 @@ def generate_launch_description():
             "uniform_rate_tool2_mm_per_s",
             default_value="3.945",
             description="uniform_feedforward 树脂(tool2)几何挤出速率 mm/s，默认 rho*v_nom=3.945。",
+        ),
+        DeclareLaunchArgument(
+            "speed_adaptive_rho_tool1",
+            default_value="1.0",
+            description="speed_adaptive 纤维(tool1)挤出-路径长度比 rho1（mm/mm）。",
+        ),
+        DeclareLaunchArgument(
+            "speed_adaptive_rho_tool2",
+            default_value="0.395",
+            description="speed_adaptive 树脂(tool2)挤出-路径长度比 rho2（mm/mm）。",
+        ),
+        DeclareLaunchArgument(
+            "speed_adaptive_filter_mode",
+            default_value="vec_ema",
+            description="speed_adaptive 速度估计滤波模式: vec_ema/raw_norm。",
+        ),
+        DeclareLaunchArgument(
+            "speed_adaptive_ema_alpha",
+            default_value="0.25",
+            description="speed_adaptive 3D 矢量速度 EMA 平滑系数 alpha in (0, 1]。",
+        ),
+        DeclareLaunchArgument(
+            "speed_adaptive_deadband_mm_s",
+            default_value="0.8",
+            description="speed_adaptive 静止噪声速度死区阈值（mm/s）。",
+        ),
+        DeclareLaunchArgument(
+            "speed_adaptive_max_v_mm_s",
+            default_value="30.0",
+            description="speed_adaptive 单拍速度上限钳位（mm/s）。",
+        ),
+        DeclareLaunchArgument(
+            "speed_adaptive_dt_max_s",
+            default_value="0.05",
+            description="speed_adaptive 相邻心跳最大有效 dt（秒），超时不跨停顿积分。",
+        ),
+        DeclareLaunchArgument(
+            "speed_adaptive_stationary_e_mode",
+            default_value="passthrough",
+            description="speed_adaptive 零位移预挤/回抽处理模式: passthrough/ignore。",
         ),
         DeclareLaunchArgument(
             "abort_lift_mm",

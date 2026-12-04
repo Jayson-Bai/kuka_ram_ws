@@ -174,6 +174,11 @@ private:
   std::optional<uint32_t> last_event_seq_triggered_;
   bool fast_first_reply_{true};
   bool first_udp_reply_sent_{false};
+  bool prev_hb_cmd_valid_{false};
+  double prev_hb_cmd_x_{0.0};
+  double prev_hb_cmd_y_{0.0};
+  double prev_hb_cmd_z_{0.0};
+  std::atomic<bool> prev_hb_cmd_reset_pending_{false};
 
   // ---- RSI telemetry (side-channel logging, mirrors uart_node) ----
   bool runtime_log_enabled_{false};
@@ -680,11 +685,7 @@ private:
           RCLCPP_WARN(get_logger(), "ABORT Z轴抬升完成(%.1fmm)，切断RSI通信", abort_lift_mm_);
           // 先发送最后一帧回复，然后退出循环
           RsiHeartBeat hb;
-          hb.stamp = now();
-          hb.ipoc = ipoc;
-          hb.seq_used = to_send.seq;
-          hb.tool_id = to_send.tool_id;
-          hb.extrude_abs = to_send.e;
+          populate_heartbeat(hb, ipoc, to_send, kuka_pose);
           heartbeat_pub_->publish(hb);
 
           std::string reply = build_reply(ipoc, to_send);
@@ -705,11 +706,7 @@ private:
 
       //发布RSI心跳包  携带本周期实际使用的seq 供UART对齐
       RsiHeartBeat hb;
-      hb.stamp = now();
-      hb.ipoc = ipoc;
-      hb.seq_used = to_send.seq;
-      hb.tool_id = to_send.tool_id;
-      hb.extrude_abs = to_send.e;
+      populate_heartbeat(hb, ipoc, to_send, kuka_pose);
       heartbeat_pub_->publish(hb);
       current_correction_pub_->publish(to_send);
 
@@ -996,6 +993,7 @@ private:
       next_seq_ = 0;
       resync_sent_ = false;
       last_event_seq_triggered_.reset();
+      prev_hb_cmd_reset_pending_.store(true, std::memory_order_release);
       state_.store(State::RUN);
       pre_pause_state_.store(State::RUN);
       RCLCPP_INFO(get_logger(), "测试模式重置 RSI 队列并保持当前修正量");
@@ -1213,6 +1211,45 @@ private:
     double b{0.0};
     double c{0.0};
   };
+
+  void populate_heartbeat(
+    RsiHeartBeat & hb,
+    const std::string & ipoc,
+    const TrajectoryPoint & to_send,
+    const std::optional<_PoseXYZABC> & kuka_pose)
+  {
+    hb.stamp = now();
+    hb.ipoc = ipoc;
+    hb.seq_used = to_send.seq;
+    hb.tool_id = to_send.tool_id;
+    hb.extrude_abs = to_send.e;
+    const bool pos_valid =
+      kuka_pose.has_value() &&
+      std::isfinite(kuka_pose->x) &&
+      std::isfinite(kuka_pose->y) &&
+      std::isfinite(kuka_pose->z);
+    hb.pos_valid = pos_valid;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    hb.pos_x = pos_valid ? kuka_pose->x : nan;
+    hb.pos_y = pos_valid ? kuka_pose->y : nan;
+    hb.pos_z = pos_valid ? kuka_pose->z : nan;
+    hb.move_type = to_send.move_type;
+    if (prev_hb_cmd_reset_pending_.exchange(false, std::memory_order_acq_rel)) {
+      prev_hb_cmd_valid_ = false;
+    }
+    bool cmd_stationary = false;
+    if (prev_hb_cmd_valid_) {
+      const double dx = to_send.x - prev_hb_cmd_x_;
+      const double dy = to_send.y - prev_hb_cmd_y_;
+      const double dz = to_send.z - prev_hb_cmd_z_;
+      cmd_stationary = (dx * dx + dy * dy + dz * dz) <= 1e-12;
+    }
+    prev_hb_cmd_x_ = to_send.x;
+    prev_hb_cmd_y_ = to_send.y;
+    prev_hb_cmd_z_ = to_send.z;
+    prev_hb_cmd_valid_ = true;
+    hb.cmd_stationary = cmd_stationary;
+  }
 
   std::optional<_PoseXYZABC> parse_kuka_xyzabc(const std::string & data_str)
   {

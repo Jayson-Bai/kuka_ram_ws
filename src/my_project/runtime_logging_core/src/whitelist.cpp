@@ -1,6 +1,7 @@
 #include "runtime_logging_core/whitelist.hpp"
 
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <sstream>
@@ -74,6 +75,21 @@ const std::map<std::string, bool> & etx_keys()
 {
   static const std::map<std::string, bool> keys = {
     {"last_extrude_abs", true},
+  };
+  return keys;
+}
+
+const std::map<std::string, bool> & dispatch_keys()
+{
+  static const std::map<std::string, bool> keys = {
+    {"policy", true},
+    {"seq_used", true},
+    {"move_type", true},
+    {"v_tcp_raw_mm_s", true},
+    {"v_tcp_filt_mm_s", true},
+    {"v_tcp_eff_mm_s", true},
+    {"extrude_abs_plan", true},
+    {"extrude_abs_sent", true},
   };
   return keys;
 }
@@ -275,6 +291,7 @@ const char * record_kind_name(RecordKind kind)
     case RecordKind::kEvent: return "event";
     case RecordKind::kETx: return "e_tx";
     case RecordKind::kRsi: return "rsi";
+    case RecordKind::kDispatch: return "dispatch";
   }
   return "unknown";
 }
@@ -289,6 +306,7 @@ const std::map<std::string, bool> & Whitelist::allowed(RecordKind kind)
     case RecordKind::kEvent: return event_keys();
     case RecordKind::kETx: return etx_keys();
     case RecordKind::kRsi: return rsi_keys();
+    case RecordKind::kDispatch: return dispatch_keys();
   }
   return hot_keys();
 }
@@ -414,6 +432,33 @@ std::vector<WhitelistedRecord> Whitelist::project(
       WhitelistedRecord rec = base(RecordKind::kETx);
       rec.fields.emplace_back("last_extrude_abs", e_abs);
       rec.tool_id = tool;
+      rec.record_seq = first_record_seq;
+      out.push_back(std::move(rec));
+      break;
+    }
+    case CaptureType::kDispatch: {
+      WhitelistedRecord rec = base(RecordKind::kDispatch);
+      const auto & d = capture.dispatch;
+      auto fmt_fixed = [](double v, int prec) -> std::string {
+        if (!std::isfinite(v)) {
+          return "";
+        }
+        char buf[48];
+        std::snprintf(buf, sizeof(buf), "%.*f", prec, v);
+        return std::string(buf);
+      };
+      rec.fields.emplace_back("policy", d.policy);
+      rec.fields.emplace_back("seq_used", std::to_string(d.seq_used));
+      rec.fields.emplace_back(
+        "move_type", std::to_string(static_cast<unsigned>(d.move_type)));
+      rec.fields.emplace_back("v_tcp_raw_mm_s", fmt_fixed(d.v_tcp_raw_mm_s, 3));
+      rec.fields.emplace_back("v_tcp_filt_mm_s", fmt_fixed(d.v_tcp_filt_mm_s, 3));
+      rec.fields.emplace_back("v_tcp_eff_mm_s", fmt_fixed(d.v_tcp_eff_mm_s, 3));
+      rec.fields.emplace_back(
+        "extrude_abs_plan", fmt_fixed(d.extrude_abs_plan, 6));
+      rec.fields.emplace_back(
+        "extrude_abs_sent", fmt_fixed(d.extrude_abs_sent, 6));
+      rec.tool_id = d.tool_id;
       rec.record_seq = first_record_seq;
       out.push_back(std::move(rec));
       break;

@@ -14,3 +14,4 @@ uint32 path_id
 bool path_end_flag
 float32 planned_time_s
 bool planned_time_valid
+uint8 move_type

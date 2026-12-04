@@ -114,11 +114,27 @@ LAUNCH_PARAMS = [
     ("baudrate", "115200", "UART 波特率", "UART 节点"),
     ("extrude_scale", "1.0", "UART 树脂挤出倍率因子（仅作用于树脂增量）", "UART 节点"),
     ("dispatch_policy", "seq_bound",
-     "挤出派发策略 (seq_bound/uniform_feedforward)", "UART 节点"),
+     "挤出派发策略 (seq_bound/uniform_feedforward/speed_adaptive)", "UART 节点"),
     ("uniform_rate_tool1_mm_per_s", "10.0",
      "uniform_feedforward 纤维(tool1)几何挤出速率 mm/s", "UART 节点"),
     ("uniform_rate_tool2_mm_per_s", "3.945",
      "uniform_feedforward 树脂(tool2)几何挤出速率 mm/s", "UART 节点"),
+    ("speed_adaptive_rho_tool1", "1.0",
+     "speed_adaptive 纤维(tool1)挤出-弧长比 rho1 (mm/mm)", "UART 节点"),
+    ("speed_adaptive_rho_tool2", "0.395",
+     "speed_adaptive 树脂(tool2)挤出-弧长比 rho2 (mm/mm)", "UART 节点"),
+    ("speed_adaptive_filter_mode", "vec_ema",
+     "speed_adaptive 速度滤波模式 (vec_ema/raw_norm)", "UART 节点"),
+    ("speed_adaptive_ema_alpha", "0.25",
+     "speed_adaptive 3D 矢量速度 EMA 系数 alpha (0,1]", "UART 节点"),
+    ("speed_adaptive_deadband_mm_s", "0.8",
+     "speed_adaptive 静止噪声速度死区 (mm/s)", "UART 节点"),
+    ("speed_adaptive_max_v_mm_s", "30.0",
+     "speed_adaptive 单拍速度上限钳位 (mm/s)", "UART 节点"),
+    ("speed_adaptive_dt_max_s", "0.05",
+     "speed_adaptive 相邻心跳最大有效 dt (s)", "UART 节点"),
+    ("speed_adaptive_stationary_e_mode", "passthrough",
+     "speed_adaptive 静止预挤/回抽模式 (passthrough/ignore)", "UART 节点"),
     ("ui_publish_period_ms", "100", "UI 状态发布周期（ms）", "系统管理器"),
     ("heartbeat_timeout_s", "1.0", "心跳超时（秒）", "系统管理器"),
     ("traj_queue_limit", "5000", "UI 轨迹队列上限", "系统管理器"),
@@ -3452,6 +3468,7 @@ class _UiStatusWidget(QtWidgets.QWidget):
         self._uniform_baseline_check = QtWidgets.QCheckBox(
             "基线模式：uniform_feedforward 均匀前馈派发（下次启动生效）")
         self._uniform_baseline_check.setObjectName("chkUniformBaseline")
+        self._uniform_baseline_check.setChecked(False)
         self._uniform_baseline_check.setToolTip(
             "勾选后启动时以 uniform_feedforward 策略派发挤出："
             "E 按心跳时间、按 tool 几何名义速率匀速累积、不再绑定 seq_used；"
@@ -3460,6 +3477,21 @@ class _UiStatusWidget(QtWidgets.QWidget):
         baseline_row.addWidget(self._uniform_baseline_check)
         baseline_row.addStretch(1)
         launch_inner.addLayout(baseline_row)
+
+        speed_adaptive_row = QtWidgets.QHBoxLayout()
+        speed_adaptive_row.setSpacing(8)
+        self._speed_adaptive_baseline_check = QtWidgets.QCheckBox(
+            "基线模式：speed_adaptive 速度自适应挤出（下次启动生效）")
+        self._speed_adaptive_baseline_check.setObjectName("chkSpeedAdaptiveBaseline")
+        self._speed_adaptive_baseline_check.setChecked(False)
+        self._speed_adaptive_baseline_check.setToolTip(
+            "勾选后启动时以 speed_adaptive 策略派发挤出："
+            "基于 KUKA RSI 实测 TCP 3D 矢量 EMA 速度 + 噪声死区 + 沉积门控实时计算挤出量，"
+            "与 uniform_feedforward 互斥；仅用于速度自适应对比基线实验。"
+            "此参数为节点只读启动参数，打印途中不可切换。")
+        speed_adaptive_row.addWidget(self._speed_adaptive_baseline_check)
+        speed_adaptive_row.addStretch(1)
+        launch_inner.addLayout(speed_adaptive_row)
 
         self._export_box = export_box
         self._launch_box = launch_box
@@ -6135,6 +6167,8 @@ class MyProjectUiPlugin(Plugin):
         self._widget._btn_stop_launch.clicked.connect(self._on_stop_launch)
         self._widget._uniform_baseline_check.toggled.connect(
             self._on_uniform_baseline_toggled)
+        self._widget._speed_adaptive_baseline_check.toggled.connect(
+            self._on_speed_adaptive_baseline_toggled)
         self._widget._runtime_log_check.toggled.connect(
             self._on_runtime_log_toggled)
 
@@ -6261,6 +6295,17 @@ class MyProjectUiPlugin(Plugin):
         dialog = _LaunchSettingsDialog(self._launch_params, self._widget)
         if dialog.exec_() == QtWidgets.QDialog.Accepted:
             self._launch_params.update(dialog.get_params())
+            self._sync_dispatch_policy_checkboxes()
+
+    def _sync_dispatch_policy_checkboxes(self):
+        policy = self._launch_params.get("dispatch_policy", "seq_bound")
+        for check, target in (
+            (self._widget._uniform_baseline_check, "uniform_feedforward"),
+            (self._widget._speed_adaptive_baseline_check, "speed_adaptive"),
+        ):
+            check.blockSignals(True)
+            check.setChecked(policy == target)
+            check.blockSignals(False)
 
     def _on_gcode_path_changed_sync(self, text):
         self._launch_params["gcode_path"] = text
@@ -6470,14 +6515,39 @@ class MyProjectUiPlugin(Plugin):
         return self._launch_params.get("npz_path") or _DEFAULT_NPZ_PATH
 
     def _on_uniform_baseline_toggled(self, checked):
-        policy = "uniform_feedforward" if checked else "seq_bound"
-        self._launch_params["dispatch_policy"] = policy
         if checked:
+            self._widget._speed_adaptive_baseline_check.blockSignals(True)
+            self._widget._speed_adaptive_baseline_check.setChecked(False)
+            self._widget._speed_adaptive_baseline_check.blockSignals(False)
+            self._launch_params["dispatch_policy"] = "uniform_feedforward"
             self._launch_params.setdefault("uniform_rate_tool1_mm_per_s", "10.0")
             self._launch_params.setdefault("uniform_rate_tool2_mm_per_s", "3.945")
             self._widget._launch_status.setText(
                 "已选择基线模式 (uniform_feedforward)，下次启动生效。")
-        else:
+        elif not self._widget._speed_adaptive_baseline_check.isChecked():
+            self._launch_params["dispatch_policy"] = "seq_bound"
+            self._widget._launch_status.setText(
+                "已恢复正常 seq_bound 派发。")
+
+    def _on_speed_adaptive_baseline_toggled(self, checked):
+        if checked:
+            self._widget._uniform_baseline_check.blockSignals(True)
+            self._widget._uniform_baseline_check.setChecked(False)
+            self._widget._uniform_baseline_check.blockSignals(False)
+            self._launch_params["dispatch_policy"] = "speed_adaptive"
+            self._launch_params.setdefault("speed_adaptive_rho_tool1", "1.0")
+            self._launch_params.setdefault("speed_adaptive_rho_tool2", "0.395")
+            self._launch_params.setdefault("speed_adaptive_filter_mode", "vec_ema")
+            self._launch_params.setdefault("speed_adaptive_ema_alpha", "0.25")
+            self._launch_params.setdefault("speed_adaptive_deadband_mm_s", "0.8")
+            self._launch_params.setdefault("speed_adaptive_max_v_mm_s", "30.0")
+            self._launch_params.setdefault("speed_adaptive_dt_max_s", "0.05")
+            self._launch_params.setdefault(
+                "speed_adaptive_stationary_e_mode", "passthrough")
+            self._widget._launch_status.setText(
+                "已选择基线模式 (speed_adaptive)，下次启动生效。")
+        elif not self._widget._uniform_baseline_check.isChecked():
+            self._launch_params["dispatch_policy"] = "seq_bound"
             self._widget._launch_status.setText(
                 "已恢复正常 seq_bound 派发。")
 

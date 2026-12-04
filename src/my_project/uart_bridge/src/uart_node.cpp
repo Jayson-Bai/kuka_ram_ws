@@ -12,6 +12,8 @@
 // =============================================================
 
 #include "uart_bridge/extrusion_wire.hpp"
+#include "uart_bridge/speed_adaptive.hpp"
+#include "uart_bridge/uniform_feedforward.hpp"
 
 #include <rclcpp/rclcpp.hpp>
 #include <rcl_interfaces/msg/parameter_descriptor.hpp>
@@ -131,13 +133,10 @@ private:
   std::atomic<bool> paused_{false};
   std::atomic<bool> aborted_{false};
 
-  struct UniformChannel
-  {
-    bool initialised{false};
-    double e_abs{0.0};
-    rclcpp::Time last_stamp{0, 0, RCL_ROS_TIME};
-  };
-  std::array<UniformChannel, 3> uniform_channels_{};
+  uart_bridge::UniformFeedforwardConfig uniform_cfg_{};
+  uart_bridge::UniformFeedforwardController uniform_{};
+  uart_bridge::SpeedAdaptiveConfig speed_adaptive_cfg_{};
+  uart_bridge::SpeedAdaptiveController speed_adaptive_{};
   std::string dispatch_policy_{"seq_bound"};
   double uniform_rate_tool1_mm_per_s_{10.0};
   double uniform_rate_tool2_mm_per_s_{3.945};
@@ -149,7 +148,7 @@ private:
   std::string run_id_;
   std::string producer_id_{"uart_node"};
   std::string producer_epoch_;
-  uint64_t capture_seq_{0};
+  std::atomic<uint64_t> capture_seq_{0};
   uint64_t record_seq_{0};
   std::atomic<bool> relay_running_{false};
   std::thread relay_thread_;
@@ -193,26 +192,67 @@ public:
       "uniform_rate_tool1_mm_per_s", 10.0, uniform_rate_descriptor);
     uniform_rate_tool2_mm_per_s_ = declare_parameter<double>(
       "uniform_rate_tool2_mm_per_s", 3.945, uniform_rate_descriptor);
+    rcl_interfaces::msg::ParameterDescriptor speed_adaptive_descriptor;
+    speed_adaptive_descriptor.read_only = true;
+    speed_adaptive_cfg_.rho_tool1 = declare_parameter<double>(
+      "speed_adaptive_rho_tool1", 1.0, speed_adaptive_descriptor);
+    speed_adaptive_cfg_.rho_tool2 = declare_parameter<double>(
+      "speed_adaptive_rho_tool2", 0.395, speed_adaptive_descriptor);
+    const auto speed_adaptive_filter_mode = declare_parameter<std::string>(
+      "speed_adaptive_filter_mode", "vec_ema", speed_adaptive_descriptor);
+    speed_adaptive_cfg_.ema_alpha = declare_parameter<double>(
+      "speed_adaptive_ema_alpha", 0.25, speed_adaptive_descriptor);
+    speed_adaptive_cfg_.deadband_mm_s = declare_parameter<double>(
+      "speed_adaptive_deadband_mm_s", 0.8, speed_adaptive_descriptor);
+    speed_adaptive_cfg_.max_v_mm_s = declare_parameter<double>(
+      "speed_adaptive_max_v_mm_s", 30.0, speed_adaptive_descriptor);
+    speed_adaptive_cfg_.dt_max_s = declare_parameter<double>(
+      "speed_adaptive_dt_max_s", 0.05, speed_adaptive_descriptor);
+    const auto speed_adaptive_stationary_e_mode = declare_parameter<std::string>(
+      "speed_adaptive_stationary_e_mode", "passthrough", speed_adaptive_descriptor);
     if (dispatch_policy_ != "seq_bound" &&
-      dispatch_policy_ != "uniform_feedforward")
+      dispatch_policy_ != "uniform_feedforward" &&
+      dispatch_policy_ != "speed_adaptive")
     {
       throw std::runtime_error(
               "unsupported dispatch_policy: " + dispatch_policy_);
     }
-    if (dispatch_policy_ == "uniform_feedforward" &&
-      (!(uniform_rate_tool1_mm_per_s_ > 0.0) ||
-       !(uniform_rate_tool2_mm_per_s_ > 0.0)))
-    {
-      throw std::runtime_error(
-              "uniform_rate_tool1_mm_per_s and uniform_rate_tool2_mm_per_s "
-              "must be > 0 when dispatch_policy=uniform_feedforward");
+    if (dispatch_policy_ == "uniform_feedforward") {
+      uniform_cfg_.rate_tool1_mm_per_s = uniform_rate_tool1_mm_per_s_;
+      uniform_cfg_.rate_tool2_mm_per_s = uniform_rate_tool2_mm_per_s_;
+      uart_bridge::validate_uniform_feedforward_config(uniform_cfg_);
+      uniform_ = uart_bridge::UniformFeedforwardController(uniform_cfg_);
     }
-    RCLCPP_INFO(
-      get_logger(),
-      "UART dispatch policy: %s (tool1 %.3f mm/s, tool2 %.3f mm/s)",
-      dispatch_policy_.c_str(),
-      uniform_rate_tool1_mm_per_s_,
-      uniform_rate_tool2_mm_per_s_);
+    if (dispatch_policy_ == "speed_adaptive") {
+      speed_adaptive_cfg_.filter_mode =
+        uart_bridge::parse_speed_adaptive_filter_mode(speed_adaptive_filter_mode);
+      speed_adaptive_cfg_.stationary_e_mode =
+        uart_bridge::parse_speed_adaptive_stationary_mode(
+          speed_adaptive_stationary_e_mode);
+      uart_bridge::validate_speed_adaptive_config(speed_adaptive_cfg_);
+      speed_adaptive_ = uart_bridge::SpeedAdaptiveController(speed_adaptive_cfg_);
+      RCLCPP_INFO(
+        get_logger(),
+        "UART dispatch policy: speed_adaptive "
+        "(rho1=%.3f, rho2=%.3f, alpha=%.2f, deadband=%.2f mm/s, "
+        "filter=%s, max_v=%.1f mm/s, dt_max=%.3f s, stationary_e=%s)",
+        speed_adaptive_cfg_.rho_tool1,
+        speed_adaptive_cfg_.rho_tool2,
+        speed_adaptive_cfg_.ema_alpha,
+        speed_adaptive_cfg_.deadband_mm_s,
+        uart_bridge::speed_adaptive_filter_mode_name(speed_adaptive_cfg_.filter_mode),
+        speed_adaptive_cfg_.max_v_mm_s,
+        speed_adaptive_cfg_.dt_max_s,
+        uart_bridge::speed_adaptive_stationary_mode_name(
+          speed_adaptive_cfg_.stationary_e_mode));
+    } else {
+      RCLCPP_INFO(
+        get_logger(),
+        "UART dispatch policy: %s (tool1 %.3f mm/s, tool2 %.3f mm/s)",
+        dispatch_policy_.c_str(),
+        uniform_rate_tool1_mm_per_s_,
+        uniform_rate_tool2_mm_per_s_);
+    }
     RCLCPP_INFO(
       get_logger(), "UART extrusion wire mode: %s",
       uart_bridge::extrusion_wire_mode_name(extrusion_mode));
@@ -247,7 +287,7 @@ public:
       "runtime_log_shutdown_timeout_ms",
       runtime_logging::kDefaultShutdownDrainMs);
     const auto ring_capacity = declare_parameter<int>(
-      "runtime_log_ring_capacity", 1024);
+      "runtime_log_ring_capacity", 4096);
     capture_ring_ = std::make_unique<BoundedRing<CaptureRecord>>(
       static_cast<size_t>(ring_capacity));
     if (runtime_log_socket_.empty()) {
@@ -415,11 +455,20 @@ private:
           publish_ready_state("event_fault:invalid_sync_payload");
           return;
         }
-        double scaled_target_mm = target_mm;
+        double sync_target_mm = target_mm;
+        if (dispatch_policy_ == "uniform_feedforward") {
+          std::lock_guard<std::mutex> flk(extrude_forward_mutex_);
+          if (const auto current_e = uniform_.current_e_abs(tool_id);
+            current_e.has_value())
+          {
+            sync_target_mm = *current_e;
+          }
+        }
+        double scaled_target_mm = sync_target_mm;
         if (tool_id == uart_bridge::kResinToolId) {
           std::lock_guard<std::mutex> flk(extrude_forward_mutex_);
           scaled_target_mm = resin_scaler_.preview(
-            tool_id, target_mm, extrude_scale_.load()).scaled_e_abs;
+            tool_id, sync_target_mm, extrude_scale_.load()).scaled_e_abs;
         }
         const int64_t target_um = static_cast<int64_t>(
           std::llround(scaled_target_mm * 1000000.0));
@@ -464,6 +513,7 @@ private:
     }
     set_ready_state(false, ev.trigger_seq, ev.event_type);
     publish_ready_state(ev_info);
+    invalidate_uniform_anchors_if_active();
   }
 
   bool has_pending_event() const
@@ -477,41 +527,81 @@ private:
     std::lock_guard<std::mutex> lk(extrude_forward_mutex_);
     extrusion_forwarder_->reset();
     resin_scaler_.reset();
-    for (auto & ch : uniform_channels_) {
-      ch = UniformChannel{};
+    uniform_.reset();
+    speed_adaptive_.reset();
+  }
+
+  void invalidate_speed_adaptive_anchors_if_active()
+  {
+    if (dispatch_policy_ == "speed_adaptive") {
+      std::lock_guard<std::mutex> lk(extrude_forward_mutex_);
+      speed_adaptive_.invalidate_motion_anchors();
+    }
+  }
+
+  void invalidate_uniform_anchors_if_active()
+  {
+    if (dispatch_policy_ == "uniform_feedforward") {
+      std::lock_guard<std::mutex> lk(extrude_forward_mutex_);
+      uniform_.invalidate_time_anchors();
+    }
+  }
+
+  void arm_uniform_post_reset_barrier_if_active(uint32_t trigger_seq)
+  {
+    if (dispatch_policy_ == "uniform_feedforward") {
+      std::lock_guard<std::mutex> lk(extrude_forward_mutex_);
+      uniform_.arm_post_reset_barrier(trigger_seq);
     }
   }
 
   void on_heartbeat(const RsiHeartBeat & hb)
   {
     if (paused_.load() || aborted_.load() || has_pending_event()) {
+      invalidate_speed_adaptive_anchors_if_active();
+      invalidate_uniform_anchors_if_active();
       return;
     }
     const double scale = extrude_scale_.load();
     double e_for_line = hb.extrude_abs;
-    if (dispatch_policy_ == "uniform_feedforward") {
-      auto & ch = uniform_channels_[
-        (hb.tool_id >= 0 && hb.tool_id <= 2) ? hb.tool_id : 0];
-      if (!ch.initialised) {
-        ch.e_abs = hb.extrude_abs;
-        ch.last_stamp = rclcpp::Time(hb.stamp);
-        ch.initialised = true;
-      } else {
-        const double dt =
-          (rclcpp::Time(hb.stamp) - ch.last_stamp).seconds();
-        if (dt > 0.0) {
-          const double rate = (hb.tool_id == 2)
-            ? uniform_rate_tool2_mm_per_s_
-            : uniform_rate_tool1_mm_per_s_;
-          ch.e_abs += rate * dt;
-          ch.last_stamp = rclcpp::Time(hb.stamp);
-        }
-      }
-      e_for_line = ch.e_abs;
-    }
+    std::optional<uart_bridge::SpeedAdaptiveOutput> sa_out;
     std::lock_guard<std::mutex> lk(extrude_forward_mutex_);
+    if (dispatch_policy_ == "uniform_feedforward") {
+      uart_bridge::UniformFeedforwardInput in;
+      in.seq_used = hb.seq_used;
+      in.tool_id = hb.tool_id;
+      in.stamp_ns = rclcpp::Time(hb.stamp).nanoseconds();
+      in.extrude_abs_plan = hb.extrude_abs;
+      in.move_type = hb.move_type;
+      in.cmd_stationary = hb.cmd_stationary;
+      const auto out = uniform_.step(in);
+      if (!out.should_forward) {
+        return;
+      }
+      e_for_line = out.e_abs;
+    } else if (dispatch_policy_ == "speed_adaptive") {
+      uart_bridge::SpeedAdaptiveInput in;
+      in.tool_id = hb.tool_id;
+      in.stamp_ns = rclcpp::Time(hb.stamp).nanoseconds();
+      in.extrude_abs_plan = hb.extrude_abs;
+      in.pos_valid = hb.pos_valid;
+      in.pos_x = hb.pos_x;
+      in.pos_y = hb.pos_y;
+      in.pos_z = hb.pos_z;
+      in.move_type = hb.move_type;
+      in.cmd_stationary = hb.cmd_stationary;
+      const auto out = speed_adaptive_.step(in);
+      if (!out.valid_tool) {
+        return;
+      }
+      e_for_line = out.e_abs;
+      sa_out = out;
+    }
     const auto scale_step = resin_scaler_.preview(hb.tool_id, e_for_line, scale);
     const double scaled = scale_step.scaled_e_abs;
+    if (sa_out.has_value()) {
+      capture_dispatch(hb, *sa_out, scaled);
+    }
     const auto prepared = extrusion_forwarder_->prepare(hb.seq_used, hb.tool_id, scaled);
     if (
       prepared.decision == uart_bridge::ExtrusionDecision::RejectNonFinite ||
@@ -709,6 +799,7 @@ private:
       publish_ready_state("event_done");
       if (ev.event_type == "extrude_reset") {
         reset_extrude_forward_state();
+        arm_uniform_post_reset_barrier_if_active(ev.trigger_seq);
       }
       current_event_.reset();
     }
@@ -754,13 +845,16 @@ private:
   {
     if (cmd == "PAUSE") {
       paused_.store(true);
+      invalidate_uniform_anchors_if_active();
       RCLCPP_INFO(get_logger(), "uart_node收到PAUSE命令，停止挤出转发");
     } else if (cmd == "RESUME") {
+      invalidate_uniform_anchors_if_active();
       paused_.store(false);
       RCLCPP_INFO(get_logger(), "uart_node收到RESUME命令，恢复挤出转发");
     } else if (cmd == "ABORT") {
       aborted_.store(true);
       paused_.store(true);
+      invalidate_uniform_anchors_if_active();
       write_line("EV 0 heat_cf 0\n");
       write_line("EV 0 heat_resin 0\n");
       {
@@ -782,7 +876,7 @@ private:
       return;
     }
     CaptureRecord rec;
-    rec.capture_seq = ++capture_seq_;
+    rec.capture_seq = capture_seq_.fetch_add(1, std::memory_order_relaxed) + 1;
     rec.host_mono_ns = runtime_logging::clock_monotonic_ns();
     rec.direction = dir;
     rec.type = runtime_logging::classify_line(line, dir);
@@ -794,6 +888,35 @@ private:
     {
       rec.line.pop_back();
     }
+    if (!capture_ring_->try_push(std::move(rec))) {
+      capture_dropped_.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+
+  void capture_dispatch(
+    const RsiHeartBeat & hb,
+    const uart_bridge::SpeedAdaptiveOutput & out,
+    double extrude_abs_sent)
+  {
+    if (!runtime_log_enabled_) {
+      return;
+    }
+    CaptureRecord rec;
+    rec.capture_seq = capture_seq_.fetch_add(1, std::memory_order_relaxed) + 1;
+    rec.host_mono_ns = runtime_logging::clock_monotonic_ns();
+    rec.direction = Direction::kTx;
+    rec.type = CaptureType::kDispatch;
+    rec.tx_ok = true;
+    rec.bytes_written = 0;
+    rec.dispatch.policy = dispatch_policy_;
+    rec.dispatch.seq_used = hb.seq_used;
+    rec.dispatch.tool_id = hb.tool_id;
+    rec.dispatch.move_type = hb.move_type;
+    rec.dispatch.v_tcp_raw_mm_s = out.v_tcp_raw_mm_s;
+    rec.dispatch.v_tcp_filt_mm_s = out.v_tcp_filt_mm_s;
+    rec.dispatch.v_tcp_eff_mm_s = out.v_tcp_eff_mm_s;
+    rec.dispatch.extrude_abs_plan = hb.extrude_abs;
+    rec.dispatch.extrude_abs_sent = extrude_abs_sent;
     if (!capture_ring_->try_push(std::move(rec))) {
       capture_dropped_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -880,6 +1003,9 @@ private:
           ++log_records_sent_;
         }
       }
+    }
+    if (rec.type == CaptureType::kDispatch) {
+      return;
     }
     UartObservation obs;
     obs.host_mono_ns = rec.host_mono_ns;
