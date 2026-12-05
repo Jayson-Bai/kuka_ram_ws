@@ -22,7 +22,6 @@ enum class RecordKind : uint8_t
   kEvent = 4,
   kETx = 5,
   kRsi = 6,
-  kDispatch = 7,
 };
 
 const char * record_kind_name(RecordKind kind);

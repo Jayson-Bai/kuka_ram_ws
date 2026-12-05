@@ -35,7 +35,7 @@ struct SpeedAdaptiveConfig
   SpeedAdaptiveFilterMode filter_mode{SpeedAdaptiveFilterMode::VecEma};
   double ema_alpha{0.25};
   double deadband_mm_s{0.8};
-  double max_v_mm_s{30.0};
+  double max_v_mm_s{17.0};
   double dt_max_s{0.05};
   SpeedAdaptiveStationaryMode stationary_e_mode{SpeedAdaptiveStationaryMode::Passthrough};
 };
@@ -44,29 +44,37 @@ struct SpeedAdaptiveChannel
 {
   bool initialised{false};
   bool has_prev_pos{false};
+  bool has_prev_cmd{false};
   bool has_prev_stamp{false};
   double e_abs{0.0};
   double last_plan_e{0.0};
-  double last_x{0.0};
-  double last_y{0.0};
-  double last_z{0.0};
+  double last_cmd_x{0.0};
+  double last_cmd_y{0.0};
+  double last_cmd_z{0.0};
+  double last_pos_x{0.0};
+  double last_pos_y{0.0};
+  double last_pos_z{0.0};
   double vx_filt{0.0};
   double vy_filt{0.0};
   double vz_filt{0.0};
+  int64_t last_ipoc{-1};
   int64_t last_stamp_ns{0};
 };
 
 struct SpeedAdaptiveInput
 {
   int32_t tool_id{0};
+  int64_t ipoc{-1};
   int64_t stamp_ns{0};
   double extrude_abs_plan{0.0};
   bool pos_valid{false};
   double pos_x{0.0};
   double pos_y{0.0};
   double pos_z{0.0};
+  double cmd_x{0.0};
+  double cmd_y{0.0};
+  double cmd_z{0.0};
   uint8_t move_type{0};
-  bool cmd_stationary{false};
 };
 
 struct SpeedAdaptiveOutput
@@ -79,6 +87,7 @@ struct SpeedAdaptiveOutput
   double dt_s{0.0};
 };
 
+int64_t parse_ipoc_ms(const std::string & ipoc) noexcept;
 SpeedAdaptiveFilterMode parse_speed_adaptive_filter_mode(const std::string & value);
 SpeedAdaptiveStationaryMode parse_speed_adaptive_stationary_mode(const std::string & value);
 const char * speed_adaptive_filter_mode_name(SpeedAdaptiveFilterMode mode) noexcept;

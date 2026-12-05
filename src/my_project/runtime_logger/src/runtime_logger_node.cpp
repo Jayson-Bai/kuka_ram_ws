@@ -80,6 +80,27 @@ public:
     rsi_tool_base_ = declare_parameter<std::string>("rsi_tool_base", "");
     rsi_spline_config_ = declare_parameter<std::string>("rsi_spline_config", "");
     rsi_extra_json_ = declare_parameter<std::string>("rsi_extra_json", "");
+    // Dispatch strategy and experiment metadata; empty values are omitted from manifest.
+    dispatch_policy_ = declare_parameter<std::string>("dispatch_policy", "");
+    extrude_scale_ = declare_parameter<std::string>("extrude_scale", "");
+    speed_adaptive_filter_mode_ =
+      declare_parameter<std::string>("speed_adaptive_filter_mode", "");
+    speed_adaptive_ema_alpha_ =
+      declare_parameter<std::string>("speed_adaptive_ema_alpha", "");
+    speed_adaptive_deadband_mm_s_ =
+      declare_parameter<std::string>("speed_adaptive_deadband_mm_s", "");
+    speed_adaptive_max_v_mm_s_ =
+      declare_parameter<std::string>("speed_adaptive_max_v_mm_s", "");
+    speed_adaptive_rho_tool1_ =
+      declare_parameter<std::string>("speed_adaptive_rho_tool1", "");
+    speed_adaptive_rho_tool2_ =
+      declare_parameter<std::string>("speed_adaptive_rho_tool2", "");
+    uniform_rate_tool1_mm_per_s_ =
+      declare_parameter<std::string>("uniform_rate_tool1_mm_per_s", "");
+    uniform_rate_tool2_mm_per_s_ =
+      declare_parameter<std::string>("uniform_rate_tool2_mm_per_s", "");
+    npz_name_ = declare_parameter<std::string>("npz_name", "");
+    specimen_tag_ = declare_parameter<std::string>("specimen_tag", "");
     if (run_id_.empty()) {
       run_id_ = make_run_id();
     }
@@ -210,6 +231,28 @@ private:
 
   std::string build_config_json()
   {
+    auto json_escape = [](const std::string & s) -> std::string {
+        std::string out;
+        out.reserve(s.size() + 8);
+        for (char c : s) {
+          switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+              if (static_cast<unsigned char>(c) < 0x20) {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
+                out += buf;
+              } else {
+                out += c;
+              }
+          }
+        }
+        return out;
+      };
     std::ostringstream os;
     os << "{";
     bool first = true;
@@ -221,7 +264,7 @@ private:
         os << ",";
       }
       first = false;
-      os << "\"" << k << "\":\"" << v << "\"";
+      os << "\"" << k << "\":\"" << json_escape(v) << "\"";
     };
     field("rsi_xml_sha256", rsi_xml_sha256_);
     field("rsi_context", rsi_context_);
@@ -229,6 +272,18 @@ private:
     field("rsi_precision", rsi_precision_);
     field("rsi_tool_base", rsi_tool_base_);
     field("rsi_spline_config", rsi_spline_config_);
+    field("dispatch_policy", dispatch_policy_);
+    field("extrude_scale", extrude_scale_);
+    field("speed_adaptive_filter_mode", speed_adaptive_filter_mode_);
+    field("speed_adaptive_ema_alpha", speed_adaptive_ema_alpha_);
+    field("speed_adaptive_deadband_mm_s", speed_adaptive_deadband_mm_s_);
+    field("speed_adaptive_max_v_mm_s", speed_adaptive_max_v_mm_s_);
+    field("speed_adaptive_rho_tool1", speed_adaptive_rho_tool1_);
+    field("speed_adaptive_rho_tool2", speed_adaptive_rho_tool2_);
+    field("uniform_rate_tool1_mm_per_s", uniform_rate_tool1_mm_per_s_);
+    field("uniform_rate_tool2_mm_per_s", uniform_rate_tool2_mm_per_s_);
+    field("npz_name", npz_name_);
+    field("specimen_tag", specimen_tag_);
     if (!rsi_extra_json_.empty()) {
       if (!first) {
         os << ",";
@@ -249,6 +304,18 @@ private:
   std::string rsi_tool_base_;
   std::string rsi_spline_config_;
   std::string rsi_extra_json_;
+  std::string dispatch_policy_;
+  std::string extrude_scale_;
+  std::string speed_adaptive_filter_mode_;
+  std::string speed_adaptive_ema_alpha_;
+  std::string speed_adaptive_deadband_mm_s_;
+  std::string speed_adaptive_max_v_mm_s_;
+  std::string speed_adaptive_rho_tool1_;
+  std::string speed_adaptive_rho_tool2_;
+  std::string uniform_rate_tool1_mm_per_s_;
+  std::string uniform_rate_tool2_mm_per_s_;
+  std::string npz_name_;
+  std::string specimen_tag_;
   std::string root_;
   std::string socket_path_;
   std::string run_id_;

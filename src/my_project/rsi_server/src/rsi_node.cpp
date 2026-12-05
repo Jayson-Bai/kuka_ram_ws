@@ -1233,6 +1233,9 @@ private:
     hb.pos_x = pos_valid ? kuka_pose->x : nan;
     hb.pos_y = pos_valid ? kuka_pose->y : nan;
     hb.pos_z = pos_valid ? kuka_pose->z : nan;
+    hb.cmd_x = to_send.x;
+    hb.cmd_y = to_send.y;
+    hb.cmd_z = to_send.z;
     hb.move_type = to_send.move_type;
     if (prev_hb_cmd_reset_pending_.exchange(false, std::memory_order_acq_rel)) {
       prev_hb_cmd_valid_ = false;

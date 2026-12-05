@@ -129,7 +129,7 @@ LAUNCH_PARAMS = [
      "speed_adaptive 3D 矢量速度 EMA 系数 alpha (0,1]", "UART 节点"),
     ("speed_adaptive_deadband_mm_s", "0.8",
      "speed_adaptive 静止噪声速度死区 (mm/s)", "UART 节点"),
-    ("speed_adaptive_max_v_mm_s", "30.0",
+    ("speed_adaptive_max_v_mm_s", "17.0",
      "speed_adaptive 单拍速度上限钳位 (mm/s)", "UART 节点"),
     ("speed_adaptive_dt_max_s", "0.05",
      "speed_adaptive 相邻心跳最大有效 dt (s)", "UART 节点"),
@@ -3463,35 +3463,37 @@ class _UiStatusWidget(QtWidgets.QWidget):
         launch_status_row.addWidget(self._launch_status, 1)
         launch_inner.addLayout(launch_status_row)
 
-        baseline_row = QtWidgets.QHBoxLayout()
-        baseline_row.setSpacing(8)
-        self._uniform_baseline_check = QtWidgets.QCheckBox(
-            "基线模式：uniform_feedforward 均匀前馈派发（下次启动生效）")
-        self._uniform_baseline_check.setObjectName("chkUniformBaseline")
-        self._uniform_baseline_check.setChecked(False)
-        self._uniform_baseline_check.setToolTip(
-            "勾选后启动时以 uniform_feedforward 策略派发挤出："
-            "E 按心跳时间、按 tool 几何名义速率匀速累积、不再绑定 seq_used；"
-            "仅用于 §4.3 ablation 对照打印。"
-            "此参数为节点只读启动参数，打印途中不可切换。")
-        baseline_row.addWidget(self._uniform_baseline_check)
-        baseline_row.addStretch(1)
-        launch_inner.addLayout(baseline_row)
+        policy_row = QtWidgets.QHBoxLayout()
+        policy_row.setSpacing(8)
+        policy_label = QtWidgets.QLabel("派发策略")
+        policy_label.setObjectName("fieldLabel")
+        self._dispatch_policy_combo = QtWidgets.QComboBox()
+        self._dispatch_policy_combo.setObjectName("cmbDispatchPolicy")
+        self._dispatch_policy_combo.addItem("seq_bound（序列绑定）", "seq_bound")
+        self._dispatch_policy_combo.addItem(
+            "uniform_feedforward（恒速前馈）", "uniform_feedforward")
+        self._dispatch_policy_combo.addItem(
+            "speed_adaptive（速度自适应）", "speed_adaptive")
+        self._dispatch_policy_combo.setCurrentIndex(0)
+        self._dispatch_policy_combo.setToolTip(
+            "选择下次启动时 uart_node 使用的挤出派发策略：\n"
+            "- seq_bound：按轨迹点序号直接绑定挤出量（默认）；\n"
+            "- uniform_feedforward：按工具几何名义速率恒速前馈；\n"
+            "- speed_adaptive：按 KUKA RSI 实测 TCP 3D 矢量 EMA 速度实时积分。\n"
+            "此参数为只读启动参数，打印途中不可切换。")
+        policy_row.addWidget(policy_label)
+        policy_row.addWidget(self._dispatch_policy_combo, 1)
+        launch_inner.addLayout(policy_row)
 
-        speed_adaptive_row = QtWidgets.QHBoxLayout()
-        speed_adaptive_row.setSpacing(8)
-        self._speed_adaptive_baseline_check = QtWidgets.QCheckBox(
-            "基线模式：speed_adaptive 速度自适应挤出（下次启动生效）")
-        self._speed_adaptive_baseline_check.setObjectName("chkSpeedAdaptiveBaseline")
-        self._speed_adaptive_baseline_check.setChecked(False)
-        self._speed_adaptive_baseline_check.setToolTip(
-            "勾选后启动时以 speed_adaptive 策略派发挤出："
-            "基于 KUKA RSI 实测 TCP 3D 矢量 EMA 速度 + 噪声死区 + 沉积门控实时计算挤出量，"
-            "与 uniform_feedforward 互斥；仅用于速度自适应对比基线实验。"
-            "此参数为节点只读启动参数，打印途中不可切换。")
-        speed_adaptive_row.addWidget(self._speed_adaptive_baseline_check)
-        speed_adaptive_row.addStretch(1)
-        launch_inner.addLayout(speed_adaptive_row)
+        active_policy_row = QtWidgets.QHBoxLayout()
+        active_policy_row.setSpacing(8)
+        self._active_dispatch_policy_label = QtWidgets.QLabel(
+            "当前激活策略: seq_bound（下次启动生效）")
+        self._active_dispatch_policy_label.setObjectName("lblActiveDispatchPolicy")
+        self._active_dispatch_policy_label.setStyleSheet(
+            "color: #1b6e3c; font-weight: 700; font-size: 12px;")
+        active_policy_row.addWidget(self._active_dispatch_policy_label, 1)
+        launch_inner.addLayout(active_policy_row)
 
         self._export_box = export_box
         self._launch_box = launch_box
@@ -6165,10 +6167,8 @@ class MyProjectUiPlugin(Plugin):
         )
         self._widget._btn_launch.clicked.connect(self._on_launch)
         self._widget._btn_stop_launch.clicked.connect(self._on_stop_launch)
-        self._widget._uniform_baseline_check.toggled.connect(
-            self._on_uniform_baseline_toggled)
-        self._widget._speed_adaptive_baseline_check.toggled.connect(
-            self._on_speed_adaptive_baseline_toggled)
+        self._widget._dispatch_policy_combo.currentIndexChanged.connect(
+            self._on_dispatch_policy_changed)
         self._widget._runtime_log_check.toggled.connect(
             self._on_runtime_log_toggled)
 
@@ -6295,17 +6295,31 @@ class MyProjectUiPlugin(Plugin):
         dialog = _LaunchSettingsDialog(self._launch_params, self._widget)
         if dialog.exec_() == QtWidgets.QDialog.Accepted:
             self._launch_params.update(dialog.get_params())
-            self._sync_dispatch_policy_checkboxes()
+            self._sync_dispatch_policy_selector()
 
-    def _sync_dispatch_policy_checkboxes(self):
+    def _update_active_dispatch_policy_label(self, policy, running=False):
+        suffix = "（运行中）" if running else "（下次启动生效）"
+        color = "#1b6e3c" if policy == "seq_bound" else "#b15e00"
+        self._widget._active_dispatch_policy_label.setText(
+            f"当前激活策略: {policy}{suffix}")
+        self._widget._active_dispatch_policy_label.setStyleSheet(
+            f"color: {color}; font-weight: 700; font-size: 12px;")
+
+    def _sync_dispatch_policy_selector(self):
         policy = self._launch_params.get("dispatch_policy", "seq_bound")
-        for check, target in (
-            (self._widget._uniform_baseline_check, "uniform_feedforward"),
-            (self._widget._speed_adaptive_baseline_check, "speed_adaptive"),
-        ):
-            check.blockSignals(True)
-            check.setChecked(policy == target)
-            check.blockSignals(False)
+        combo = self._widget._dispatch_policy_combo
+        idx = combo.findData(policy)
+        if idx < 0:
+            policy = "seq_bound"
+            idx = 0
+        combo.blockSignals(True)
+        combo.setCurrentIndex(idx)
+        combo.blockSignals(False)
+        running = (
+            self._launch_process is not None
+            and self._launch_process.poll() is None
+        )
+        self._update_active_dispatch_policy_label(policy, running=running)
 
     def _on_gcode_path_changed_sync(self, text):
         self._launch_params["gcode_path"] = text
@@ -6514,42 +6528,30 @@ class MyProjectUiPlugin(Plugin):
     def _test_mode_bootstrap_npz_path(self):
         return self._launch_params.get("npz_path") or _DEFAULT_NPZ_PATH
 
-    def _on_uniform_baseline_toggled(self, checked):
-        if checked:
-            self._widget._speed_adaptive_baseline_check.blockSignals(True)
-            self._widget._speed_adaptive_baseline_check.setChecked(False)
-            self._widget._speed_adaptive_baseline_check.blockSignals(False)
-            self._launch_params["dispatch_policy"] = "uniform_feedforward"
+    def _on_dispatch_policy_changed(self, _index):
+        policy = self._widget._dispatch_policy_combo.currentData() or "seq_bound"
+        self._launch_params["dispatch_policy"] = policy
+        if policy == "uniform_feedforward":
             self._launch_params.setdefault("uniform_rate_tool1_mm_per_s", "10.0")
             self._launch_params.setdefault("uniform_rate_tool2_mm_per_s", "3.945")
             self._widget._launch_status.setText(
-                "已选择基线模式 (uniform_feedforward)，下次启动生效。")
-        elif not self._widget._speed_adaptive_baseline_check.isChecked():
-            self._launch_params["dispatch_policy"] = "seq_bound"
-            self._widget._launch_status.setText(
-                "已恢复正常 seq_bound 派发。")
-
-    def _on_speed_adaptive_baseline_toggled(self, checked):
-        if checked:
-            self._widget._uniform_baseline_check.blockSignals(True)
-            self._widget._uniform_baseline_check.setChecked(False)
-            self._widget._uniform_baseline_check.blockSignals(False)
-            self._launch_params["dispatch_policy"] = "speed_adaptive"
+                "已选择基线策略 (uniform_feedforward)，下次启动生效。")
+        elif policy == "speed_adaptive":
             self._launch_params.setdefault("speed_adaptive_rho_tool1", "1.0")
             self._launch_params.setdefault("speed_adaptive_rho_tool2", "0.395")
             self._launch_params.setdefault("speed_adaptive_filter_mode", "vec_ema")
             self._launch_params.setdefault("speed_adaptive_ema_alpha", "0.25")
             self._launch_params.setdefault("speed_adaptive_deadband_mm_s", "0.8")
-            self._launch_params.setdefault("speed_adaptive_max_v_mm_s", "30.0")
+            self._launch_params.setdefault("speed_adaptive_max_v_mm_s", "17.0")
             self._launch_params.setdefault("speed_adaptive_dt_max_s", "0.05")
             self._launch_params.setdefault(
                 "speed_adaptive_stationary_e_mode", "passthrough")
             self._widget._launch_status.setText(
-                "已选择基线模式 (speed_adaptive)，下次启动生效。")
-        elif not self._widget._uniform_baseline_check.isChecked():
-            self._launch_params["dispatch_policy"] = "seq_bound"
+                "已选择基线策略 (speed_adaptive)，下次启动生效。")
+        else:
             self._widget._launch_status.setText(
-                "已恢复正常 seq_bound 派发。")
+                "已选择默认策略 (seq_bound)，下次启动生效。")
+        self._update_active_dispatch_policy_label(policy, running=False)
 
     def _sync_pause_process_parameters(self):
         widget = self._widget
@@ -6689,6 +6691,9 @@ class MyProjectUiPlugin(Plugin):
             default = _LAUNCH_DEFAULTS.get(name, "")
             if value != default:
                 cmd.append(f"{name}:={value}")
+        if npz_launch_path and not self._launch_params.get("npz_name"):
+            cmd.append(f"npz_name:={os.path.basename(str(npz_launch_path))}")
+        active_policy = self._launch_params.get("dispatch_policy", "seq_bound")
         try:
             self._launch_process = subprocess.Popen(
                 cmd,
@@ -6697,7 +6702,10 @@ class MyProjectUiPlugin(Plugin):
             self._widget._btn_launch.setEnabled(False)
             self._widget._btn_stop_launch.setEnabled(True)
             self._widget._btn_launch_settings.setEnabled(False)
-            self._widget._launch_status.setText("运行中（等待 KUKA 首包...")
+            self._widget._dispatch_policy_combo.setEnabled(False)
+            self._update_active_dispatch_policy_label(active_policy, running=True)
+            self._widget._launch_status.setText(
+                f"运行中（策略: {active_policy}，等待 KUKA 首包...")
             self._widget._launch_status.setStyleSheet(
                 "color: #1b6e3c; font-weight: 700; font-size: 13px;"
             )
@@ -6728,6 +6736,10 @@ class MyProjectUiPlugin(Plugin):
         self._widget._btn_launch.setEnabled(True)
         self._widget._btn_stop_launch.setEnabled(False)
         self._widget._btn_launch_settings.setEnabled(True)
+        self._widget._dispatch_policy_combo.setEnabled(True)
+        self._update_active_dispatch_policy_label(
+            self._launch_params.get("dispatch_policy", "seq_bound"),
+            running=False)
         self._widget._launch_status.setText("已停止")
         self._widget._launch_status.setStyleSheet(
             "color: #b42318; font-weight: 700; font-size: 13px;"
@@ -6742,6 +6754,10 @@ class MyProjectUiPlugin(Plugin):
             self._widget._btn_launch.setEnabled(True)
             self._widget._btn_stop_launch.setEnabled(False)
             self._widget._btn_launch_settings.setEnabled(True)
+            self._widget._dispatch_policy_combo.setEnabled(True)
+            self._update_active_dispatch_policy_label(
+                self._launch_params.get("dispatch_policy", "seq_bound"),
+                running=False)
             if rc == 0:
                 self._widget._launch_status.setText("已退出")
                 self._widget._launch_status.setStyleSheet(

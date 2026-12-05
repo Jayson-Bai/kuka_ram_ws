@@ -82,24 +82,33 @@ def test_seq_gap_detected(tmp_path):
     assert "count mismatch" in result.stdout
 
 
-def test_dispatch_record_passes_whitelist(tmp_path):
+def test_etx_with_seq_passes_whitelist(tmp_path):
+    rec = {
+        "schema_version": 1, "run_id": "test123",
+        "producer_id": "uart_node", "producer_epoch": 1,
+        "record_seq": 0, "capture_seq": 0, "kind": "e_tx",
+        "host_mono_ns": 1000, "valid": True, "tx_ok": True,
+        "bytes_written": 21,
+        "data": {
+            "seq": 19849,
+            "last_extrude_abs": 232.314819,
+        },
+    }
+    run_dir = _write_run(tmp_path, [rec])
+    result = _run_checker(run_dir)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_unknown_dispatch_kind_rejected(tmp_path):
     rec = {
         "schema_version": 1, "run_id": "test123",
         "producer_id": "uart_node", "producer_epoch": 1,
         "record_seq": 0, "capture_seq": 0, "kind": "dispatch",
         "host_mono_ns": 1000, "valid": True, "tx_ok": True,
         "bytes_written": 0,
-        "data": {
-            "policy": "speed_adaptive",
-            "seq_used": 18594,
-            "move_type": 3,
-            "v_tcp_raw_mm_s": 9.261,
-            "v_tcp_filt_mm_s": 9.814,
-            "v_tcp_eff_mm_s": 9.814,
-            "extrude_abs_plan": 190.733246,
-            "extrude_abs_sent": 190.698412,
-        },
+        "data": {"policy": "speed_adaptive"},
     }
     run_dir = _write_run(tmp_path, [rec])
     result = _run_checker(run_dir)
-    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.returncode == 1
+    assert "unknown kind" in result.stdout

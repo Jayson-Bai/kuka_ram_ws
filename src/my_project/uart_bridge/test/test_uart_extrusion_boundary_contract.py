@@ -280,6 +280,11 @@ def test_speed_adaptive_parameters_are_read_only_and_wired_into_heartbeat_and_re
     source = _source()
     callback = _between(source, "add_on_set_parameters_callback(", "//订阅心跳包")
     assert "speed_adaptive_descriptor.read_only = true" in source
+    assert re.search(
+        r'declare_parameter<double>\(\s*"speed_adaptive_max_v_mm_s"'
+        r'\s*,\s*17\.0',
+        source,
+    )
     for name in (
         "speed_adaptive_rho_tool1",
         "speed_adaptive_rho_tool2",
@@ -309,9 +314,42 @@ def test_speed_adaptive_parameters_are_read_only_and_wired_into_heartbeat_and_re
         "void read_loop",
     )
     assert 'dispatch_policy_ == "speed_adaptive"' in heartbeat
+    assert "uart_bridge::parse_ipoc_ms(hb.ipoc)" in heartbeat
+    assert "in.cmd_x = hb.cmd_x;" in heartbeat
+    assert "in.cmd_y = hb.cmd_y;" in heartbeat
+    assert "in.cmd_z = hb.cmd_z;" in heartbeat
     assert "speed_adaptive_.step(in)" in heartbeat
-    assert "capture_dispatch(hb, *sa_out, scaled)" in heartbeat
+    assert "capture_dispatch" not in source
     assert "invalidate_speed_adaptive_anchors_if_active();" in heartbeat
+
+    sys_cmd = _between(
+        source,
+        "void on_system_command(const std::string & cmd)",
+        "// ---- runtime logging internals ----",
+    )
+    assert sys_cmd.count("invalidate_speed_adaptive_anchors_if_active();") >= 2
+
+    launch_source = _startup_source()
+    logger_node = _between(
+        launch_source,
+        "    runtime_logger_node = Node(",
+        "\n    # 1 Hz UI telemetry aggregator.",
+    )
+    for meta_key in (
+        "dispatch_policy",
+        "extrude_scale",
+        "speed_adaptive_filter_mode",
+        "speed_adaptive_ema_alpha",
+        "speed_adaptive_deadband_mm_s",
+        "speed_adaptive_max_v_mm_s",
+        "speed_adaptive_rho_tool1",
+        "speed_adaptive_rho_tool2",
+        "uniform_rate_tool1_mm_per_s",
+        "uniform_rate_tool2_mm_per_s",
+        "npz_name",
+        "specimen_tag",
+    ):
+        assert f'"{meta_key}": ParameterValue(' in logger_node
 
 
 def test_ipoc_atomic_heartbeat_and_move_type_contract():
@@ -336,11 +374,17 @@ def test_ipoc_atomic_heartbeat_and_move_type_contract():
         "float64 pos_x",
         "float64 pos_y",
         "float64 pos_z",
+        "float64 cmd_x",
+        "float64 cmd_y",
+        "float64 cmd_z",
         "uint8 move_type",
         "bool cmd_stationary",
     ):
         assert field in hb_msg
     assert "void populate_heartbeat(" in rsi_cpp
     assert "hb.pos_valid = pos_valid;" in rsi_cpp
+    assert "hb.cmd_x = to_send.x;" in rsi_cpp
+    assert "hb.cmd_y = to_send.y;" in rsi_cpp
+    assert "hb.cmd_z = to_send.z;" in rsi_cpp
     assert "hb.move_type = to_send.move_type;" in rsi_cpp
     assert "hb.cmd_stationary = cmd_stationary;" in rsi_cpp

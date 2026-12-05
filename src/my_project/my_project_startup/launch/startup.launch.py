@@ -85,6 +85,8 @@ def generate_launch_description():
     rsi_tool_base = LaunchConfiguration("rsi_tool_base")
     rsi_spline_config = LaunchConfiguration("rsi_spline_config")
     rsi_extra_json = LaunchConfiguration("rsi_extra_json")
+    npz_name = LaunchConfiguration("npz_name")
+    specimen_tag = LaunchConfiguration("specimen_tag")
     baudrate = LaunchConfiguration("baudrate")
     extrude_scale = LaunchConfiguration("extrude_scale")
     extrusion_wire_mode = LaunchConfiguration("extrusion_wire_mode")
@@ -256,6 +258,26 @@ def generate_launch_description():
             "rsi_tool_base": ParameterValue(rsi_tool_base, value_type=str),
             "rsi_spline_config": ParameterValue(rsi_spline_config, value_type=str),
             "rsi_extra_json": ParameterValue(rsi_extra_json, value_type=str),
+            "dispatch_policy": ParameterValue(dispatch_policy, value_type=str),
+            "extrude_scale": ParameterValue(extrude_scale, value_type=str),
+            "speed_adaptive_filter_mode": ParameterValue(
+                speed_adaptive_filter_mode, value_type=str),
+            "speed_adaptive_ema_alpha": ParameterValue(
+                speed_adaptive_ema_alpha, value_type=str),
+            "speed_adaptive_deadband_mm_s": ParameterValue(
+                speed_adaptive_deadband_mm_s, value_type=str),
+            "speed_adaptive_max_v_mm_s": ParameterValue(
+                speed_adaptive_max_v_mm_s, value_type=str),
+            "speed_adaptive_rho_tool1": ParameterValue(
+                speed_adaptive_rho_tool1, value_type=str),
+            "speed_adaptive_rho_tool2": ParameterValue(
+                speed_adaptive_rho_tool2, value_type=str),
+            "uniform_rate_tool1_mm_per_s": ParameterValue(
+                uniform_rate_tool1_mm_per_s, value_type=str),
+            "uniform_rate_tool2_mm_per_s": ParameterValue(
+                uniform_rate_tool2_mm_per_s, value_type=str),
+            "npz_name": ParameterValue(npz_name, value_type=str),
+            "specimen_tag": ParameterValue(specimen_tag, value_type=str),
         }],
     )
 
@@ -519,8 +541,8 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "speed_adaptive_max_v_mm_s",
-            default_value="30.0",
-            description="speed_adaptive 单拍速度上限钳位（mm/s）。",
+            default_value="17.0",
+            description="speed_adaptive 单拍速度上限钳位（mm/s），默认 17.0 以满足 1800 sps 安全上限。",
         ),
         DeclareLaunchArgument(
             "speed_adaptive_dt_max_s",
@@ -716,6 +738,16 @@ def generate_launch_description():
             description=(
                 "Free-form JSON object merged into manifest config.extra; "
                 "use for one-off fields not covered by named parameters."),
+        ),
+        DeclareLaunchArgument(
+            "npz_name",
+            default_value="",
+            description="本次加载的 Runtime NPZ / Manifest 文件名（写入 manifest.json）。",
+        ),
+        DeclareLaunchArgument(
+            "specimen_tag",
+            default_value="",
+            description="本次实验试样编号标签（如 GeoA_speed_01，写入 manifest.json）。",
         ),
         rsi_node,
         uart_node,

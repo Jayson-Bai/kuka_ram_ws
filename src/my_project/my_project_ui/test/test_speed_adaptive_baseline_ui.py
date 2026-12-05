@@ -18,28 +18,24 @@ def _launch():
     return LAUNCH.read_text(encoding="utf-8")
 
 
-def test_speed_adaptive_checkbox_is_adjacent_to_uniform_and_unchecked_by_default():
+def test_dispatch_policy_uses_three_way_dropdown_and_active_label():
     src = _ui()
 
-    assert "self._uniform_baseline_check = QtWidgets.QCheckBox(" in src
-    assert "self._speed_adaptive_baseline_check = QtWidgets.QCheckBox(" in src
-    assert '"chkSpeedAdaptiveBaseline"' in src
-    assert "self._speed_adaptive_baseline_check.setChecked(False)" in src
-    assert "self._widget._speed_adaptive_baseline_check.toggled.connect(" in src
-    assert "self._on_speed_adaptive_baseline_toggled" in src
-
-    # Placed directly adjacent to uniform_feedforward inside launch_inner.
-    launch_block = src.split("baseline_row = QtWidgets.QHBoxLayout()", 1)[1].split(
-        "self._export_box = export_box", 1
-    )[0]
-    assert "launch_inner.addLayout(baseline_row)" in launch_block
-    assert "launch_inner.addLayout(speed_adaptive_row)" in launch_block
-    assert launch_block.index("launch_inner.addLayout(baseline_row)") < launch_block.index(
-        "launch_inner.addLayout(speed_adaptive_row)"
-    )
+    assert "self._dispatch_policy_combo = QtWidgets.QComboBox()" in src
+    assert '"cmbDispatchPolicy"' in src
+    assert '"seq_bound"' in src
+    assert '"uniform_feedforward"' in src
+    assert '"speed_adaptive"' in src
+    assert "self._dispatch_policy_combo.setCurrentIndex(0)" in src
+    assert "self._active_dispatch_policy_label = QtWidgets.QLabel(" in src
+    assert '"lblActiveDispatchPolicy"' in src
+    assert "self._widget._dispatch_policy_combo.currentIndexChanged.connect(" in src
+    assert "self._on_dispatch_policy_changed" in src
+    assert "self._uniform_baseline_check" not in src
+    assert "self._speed_adaptive_baseline_check" not in src
 
 
-def test_speed_adaptive_toggle_is_mutually_exclusive_and_passed_at_launch():
+def test_speed_adaptive_defaults_match_v3_and_sync_with_launch():
     src = _ui()
     launch = _launch()
 
@@ -49,7 +45,7 @@ def test_speed_adaptive_toggle_is_mutually_exclusive_and_passed_at_launch():
         ("speed_adaptive_filter_mode", "vec_ema"),
         ("speed_adaptive_ema_alpha", "0.25"),
         ("speed_adaptive_deadband_mm_s", "0.8"),
-        ("speed_adaptive_max_v_mm_s", "30.0"),
+        ("speed_adaptive_max_v_mm_s", "17.0"),
         ("speed_adaptive_dt_max_s", "0.05"),
         ("speed_adaptive_stationary_e_mode", "passthrough"),
     ):
@@ -57,20 +53,20 @@ def test_speed_adaptive_toggle_is_mutually_exclusive_and_passed_at_launch():
         assert f'"{name}",' in launch
         assert f'default_value="{default}"' in launch
 
-    sa_toggle = src.split("def _on_speed_adaptive_baseline_toggled", 1)[1].split(
+    handler = src.split("def _on_dispatch_policy_changed", 1)[1].split(
         "\n    def ", 1
     )[0]
-    assert 'self._launch_params["dispatch_policy"] = "speed_adaptive"' in sa_toggle
-    assert "self._widget._uniform_baseline_check.setChecked(False)" in sa_toggle
-    assert 'self._launch_params["dispatch_policy"] = "seq_bound"' in sa_toggle
-
-    uni_toggle = src.split("def _on_uniform_baseline_toggled", 1)[1].split(
-        "\n    def ", 1
-    )[0]
-    assert "self._widget._speed_adaptive_baseline_check.setChecked(False)" in uni_toggle
-    assert 'self._launch_params["dispatch_policy"] = "uniform_feedforward"' in uni_toggle
+    assert 'self._launch_params["dispatch_policy"] = policy' in handler
+    assert 'self._launch_params.setdefault("speed_adaptive_max_v_mm_s", "17.0")' in handler
+    assert "self._update_active_dispatch_policy_label(policy, running=False)" in handler
 
     settings = src.split("def _on_launch_settings", 1)[1].split(
-        "def _on_gcode_path_changed_sync", 1
+        "def _update_active_dispatch_policy_label", 1
     )[0]
-    assert "self._sync_dispatch_policy_checkboxes()" in settings
+    assert "self._sync_dispatch_policy_selector()" in settings
+
+    do_launch = src.split("def _do_launch", 1)[1].split(
+        "def _on_stop_launch", 1
+    )[0]
+    assert "self._widget._dispatch_policy_combo.setEnabled(False)" in do_launch
+    assert "self._update_active_dispatch_policy_label(active_policy, running=True)" in do_launch

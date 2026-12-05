@@ -26,21 +26,6 @@ enum class CaptureType : uint8_t
   kEwarn = 6,
   kEvent = 7,    // EV / EVACK / EVDONE / EVERR
   kTx = 8,       // host TX line (E / EV / other)
-  kDispatch = 9, // host extrusion dispatch diagnostics (speed_adaptive)
-};
-
-/* Host-side extrusion dispatch diagnostic payload (non-blocking ring capture). */
-struct DispatchCapture
-{
-  std::string policy;
-  uint32_t seq_used{0};
-  int32_t tool_id{0};
-  uint8_t move_type{0};
-  double v_tcp_raw_mm_s{0.0};
-  double v_tcp_filt_mm_s{0.0};
-  double v_tcp_eff_mm_s{0.0};
-  double extrude_abs_plan{0.0};
-  double extrude_abs_sent{0.0};
 };
 
 /*
@@ -57,7 +42,6 @@ struct CaptureRecord
   bool tx_ok{true};              // TX only: boost::asio write result
   uint32_t bytes_written{0};     // TX only
   std::string line;              // wire text without trailing \r\n
-  DispatchCapture dispatch{};    // populated only when type == CaptureType::kDispatch
 };
 
 int64_t clock_monotonic_ns();
