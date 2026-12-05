@@ -1363,6 +1363,9 @@ class _UiStatusWidget(QtWidgets.QWidget):
             self._title_label.setText("正式打印")
             self._launch_box.setTitle("启动")
         self._print_progress_widget.setVisible(mode == _MODE_PAGE_PRINT)
+        self._print_time_widget.setVisible(
+            mode in (_MODE_PAGE_PRINT, _MODE_PAGE_TEST)
+        )
         self._mode_stack.setCurrentWidget(self._content_scroll)
 
     def _show_mode_select(self):
@@ -1432,14 +1435,19 @@ class _UiStatusWidget(QtWidgets.QWidget):
         self._btn_mode_back.setObjectName("btnModeBack")
         self._btn_mode_back.setMinimumHeight(28)
         self._btn_mode_back.setCursor(QtCore.Qt.PointingHandCursor)
-        self._print_progress_widget = QtWidgets.QWidget()
-        self._print_progress_widget.setObjectName("printProgressWidget")
-        progress_layout = QtWidgets.QVBoxLayout(self._print_progress_widget)
+        self._print_time_widget = QtWidgets.QWidget()
+        self._print_time_widget.setObjectName("printTimeWidget")
+        progress_layout = QtWidgets.QVBoxLayout(self._print_time_widget)
         progress_layout.setContentsMargins(0, 0, 0, 0)
         progress_layout.setSpacing(2)
         progress_summary_layout = QtWidgets.QHBoxLayout()
         progress_summary_layout.setContentsMargins(0, 0, 0, 0)
         progress_summary_layout.setSpacing(6)
+        self._print_progress_widget = QtWidgets.QWidget()
+        self._print_progress_widget.setObjectName("printProgressWidget")
+        layer_progress_layout = QtWidgets.QHBoxLayout(self._print_progress_widget)
+        layer_progress_layout.setContentsMargins(0, 0, 0, 0)
+        layer_progress_layout.setSpacing(6)
         self._print_progress_label = QtWidgets.QLabel("层进度 -- / --")
         self._print_progress_label.setObjectName("printProgressLabel")
         self._print_progress_label.setAlignment(
@@ -1476,9 +1484,10 @@ class _UiStatusWidget(QtWidgets.QWidget):
         progress_layout.addWidget(self._print_time_breakdown_label)
         progress_layout.addWidget(self._print_time_event_label)
         self._print_progress_widget.setVisible(False)
+        self._print_time_widget.setVisible(False)
 
         header.addWidget(self._title_label, 1)
-        header.addWidget(self._print_progress_widget)
+        header.addWidget(self._print_time_widget)
         header.addWidget(self._btn_mode_back)
         layout.addLayout(header, 0, 0, 1, 3)
 

@@ -281,6 +281,13 @@ private:
         print_test_mode_active_.store(true);
       }
       paused_.store(false);
+      if (timing_plan_pub_) {
+        PrintTimingPlan cleared;
+        cleared.stamp = now();
+        cleared.valid = false;
+        cleared.breakdown_valid = false;
+        timing_plan_pub_->publish(cleared);
+      }
       RCLCPP_INFO(get_logger(), "测试模式RESET：清空中心节点旧NPZ轨迹源");
     }
   }

@@ -183,6 +183,8 @@ void NpzLoader::load_timing_metadata(const std::string & path)
   cut_sync_waits_s_.clear();
   cut_injected_wait_s_ = 0.0;
   planned_cut_injected_wait_time_s_ = 0.0;
+  cut_firmware_time_s_ = 0.0;
+  planned_cut_firmware_time_s_ = 0.0;
   planned_cut_count_ = 0;
   planned_tool_change_count_ = 0;
   planned_unquantified_event_count_ = 0;
@@ -216,7 +218,7 @@ void NpzLoader::load_timing_metadata(const std::string & path)
   double cut_count = 0.0;
   double tool_change_count = 0.0;
   double unquantified_count = 0.0;
-  const bool has_breakdown =
+  const bool has_core_breakdown =
     read_json_number(content, "planned_print_motion_time_s", print_motion) &&
     read_json_number(content, "planned_travel_time_s", travel) &&
     read_json_number(content, "planned_wait_time_s", wait) &&
@@ -224,13 +226,20 @@ void NpzLoader::load_timing_metadata(const std::string & path)
     read_json_number(content, "cut_injected_wait_s", cut_injected_wait) &&
     read_json_number(
     content, "planned_cut_injected_wait_time_s", cut_injected_wait_total) &&
-    read_json_number(content, "cut_firmware_time_s", cut_firmware_time) &&
-    read_json_number(
-    content, "planned_cut_firmware_time_s", cut_firmware_total) &&
     read_json_number(content, "planned_cut_count", cut_count) &&
     read_json_number(content, "planned_tool_change_count", tool_change_count) &&
     read_json_number(
     content, "planned_unquantified_event_count", unquantified_count);
+  const bool has_cut_firmware =
+    read_json_number(content, "cut_firmware_time_s", cut_firmware_time) &&
+    read_json_number(
+    content, "planned_cut_firmware_time_s", cut_firmware_total);
+  if (has_core_breakdown && !has_cut_firmware && cut_count == 0.0) {
+    cut_firmware_time = 11.3;
+    cut_firmware_total = 0.0;
+  }
+  const bool has_breakdown =
+    has_core_breakdown && (has_cut_firmware || cut_count == 0.0);
   const double category_sum = print_motion + travel + wait + cut;
   const bool has_cut_schedule =
     read_json_number(content, "planned_cut_blocking_wait_time_s", cut_blocking_total) &&
@@ -239,7 +248,7 @@ void NpzLoader::load_timing_metadata(const std::string & path)
   double cut_wait_sum = 0.0;
   bool valid_cut_schedule = has_cut_schedule &&
     cut_blocking_total >= 0.0 && cut_sync_seqs.size() == cut_sync_waits.size() &&
-    cut_sync_seqs.size() == static_cast<size_t>(cut_count) &&
+    cut_sync_seqs.size() <= static_cast<size_t>(cut_count) &&
     std::floor(cut_count) == cut_count;
   for (size_t i = 0; valid_cut_schedule && i < cut_sync_seqs.size(); ++i) {
     const double seq = cut_sync_seqs[i];

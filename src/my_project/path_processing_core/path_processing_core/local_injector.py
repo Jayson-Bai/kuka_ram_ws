@@ -1385,6 +1385,182 @@ def _cut_sync_waits(arrays, static, firmware_time_s):
     return waits
 
 
+def _infer_timing_categories(
+    arrays: dict[str, np.ndarray], static: dict[str, np.ndarray],
+) -> np.ndarray | None:
+    """Derive per-row timing categories when an input Core NPZ omits them.
+
+    Follows the same print/travel/wait/cut/event semantics as npz_exporter so
+    external slicer Core NPZs produce identical version-3 timing sidecars
+    without altering the trajectory NPZ schema.
+    """
+    n = len(arrays["seq"])
+    if n == 0:
+        return np.empty(0, dtype=np.uint8)
+    move_keys = static.get("move_type_vocab_keys")
+    move_vals = static.get("move_type_vocab_vals")
+    if move_keys is None or move_vals is None:
+        return None
+    move_by_name = {
+        name: code for code, name in _decode_vocab(move_keys, move_vals).items()
+    }
+    role_keys = static.get("core_injection_role_vocab_keys")
+    role_vals = static.get("core_injection_role_vocab_vals")
+    role_by_name = (
+        {name: code for code, name in _decode_vocab(role_keys, role_vals).items()}
+        if role_keys is not None and role_vals is not None
+        else {}
+    )
+
+    event_mask = arrays["event_flag"] != 0
+    move_types = arrays["move_type"]
+    categories = np.full(n, _TIMING_PRINT, dtype=np.uint8)
+
+    travel_codes = [
+        move_by_name[name] for name in ("TRAVEL", "TRAVEL_FIT")
+        if name in move_by_name
+    ]
+    if travel_codes:
+        categories[np.isin(move_types, travel_codes)] = _TIMING_TRAVEL
+
+    print_code = move_by_name.get("PRINT")
+    non_ev_idx = np.flatnonzero(~event_mask)
+    if print_code is not None and len(non_ev_idx):
+        pose_keys = (
+            _HIGH_PRECISION_POSE_FIELDS
+            if _has_high_precision(arrays)
+            else ("x", "y", "z", "a", "b", "c")
+        )
+        mt_ne = move_types[non_ev_idx]
+        if "src_line" in arrays:
+            pid_ne = arrays["path_id"][non_ev_idx]
+            src_ne = arrays["src_line"][non_ev_idx]
+            split = np.zeros(len(non_ev_idx), dtype=bool)
+            split[0] = True
+            if len(non_ev_idx) > 1:
+                split[1:] = (
+                    (np.diff(non_ev_idx) > 1)
+                    | (mt_ne[1:] != mt_ne[:-1])
+                    | (pid_ne[1:] != pid_ne[:-1])
+                    | (src_ne[1:] != src_ne[:-1])
+                )
+            starts = np.flatnonzero(split)
+            ends = np.empty_like(starts)
+            ends[:-1] = starts[1:]
+            ends[-1] = len(non_ev_idx)
+            for s, e in zip(starts, ends):
+                if mt_ne[s] != print_code:
+                    continue
+                if s == 0 and e - s <= 1:
+                    continue
+                src_bytes = bytes(src_ne[s]).split(b"\x00", 1)[0]
+                if b"-" in src_bytes[1:]:
+                    continue
+                row_start = int(non_ev_idx[s])
+                row_end = int(non_ev_idx[e - 1]) + 1
+                ref_row = int(non_ev_idx[s - 1]) if s > 0 else row_start
+                stationary = True
+                for key in pose_keys:
+                    col = arrays[key]
+                    if not np.all(
+                        np.abs(col[row_start:row_end] - col[ref_row]) <= 1e-6
+                    ):
+                        stationary = False
+                        break
+                if stationary:
+                    categories[row_start:row_end] = _TIMING_WAIT
+        else:
+            same_prev = np.zeros(len(non_ev_idx), dtype=bool)
+            if len(non_ev_idx) > 1:
+                same_prev[1:] = True
+                for key in pose_keys:
+                    col = arrays[key][non_ev_idx]
+                    same_prev[1:] &= np.abs(np.diff(col)) <= 1e-6
+            same_next = np.zeros(len(non_ev_idx), dtype=bool)
+            same_next[:-1] = same_prev[1:]
+            next_is_print = np.zeros(len(non_ev_idx), dtype=bool)
+            next_is_print[:-1] = mt_ne[1:] == print_code
+            is_wait_ne = (
+                (mt_ne == print_code)
+                & same_prev
+                & (same_next | ~next_is_print)
+            )
+            categories[non_ev_idx[is_wait_ne]] = _TIMING_WAIT
+
+    roles_arr = arrays.get("core_injection_role")
+    block_ids = arrays.get("core_injection_block_id")
+    if roles_arr is not None and role_by_name:
+        for role_name in ("resin_layer_end_retract", "resin_layer_start_prime"):
+            role_code = role_by_name.get(role_name)
+            if role_code is not None:
+                categories[(~event_mask) & (roles_arr == role_code)] = _TIMING_WAIT
+
+        cut_event_code = role_by_name.get("cut_event")
+        cut_action_code = role_by_name.get("cut_action")
+        cut_post_code = role_by_name.get("cut_post")
+        if cut_action_code is not None:
+            cut_src_by_bid: dict[int, Any] = {}
+            if (
+                cut_event_code is not None
+                and block_ids is not None
+                and "src_line" in arrays
+            ):
+                for ev_i in np.flatnonzero(
+                    (roles_arr == cut_event_code) & (block_ids >= 0)
+                ):
+                    cut_src_by_bid[int(block_ids[ev_i])] = arrays["src_line"][ev_i]
+            action_idx = np.flatnonzero((~event_mask) & (roles_arr == cut_action_code))
+            last_action_by_bid: dict[int, int] = {}
+            if len(action_idx):
+                if block_ids is not None and cut_src_by_bid and "src_line" in arrays:
+                    action_bids = block_ids[action_idx]
+                    action_srcs = arrays["src_line"][action_idx]
+                    for b_val in np.unique(action_bids):
+                        b_int = int(b_val)
+                        sel = action_bids == b_int
+                        if b_int in cut_src_by_bid:
+                            sel = sel & (action_srcs == cut_src_by_bid[b_int])
+                        chosen = action_idx[sel]
+                        if len(chosen):
+                            categories[chosen] = _TIMING_CUT
+                            if b_int >= 0:
+                                last_action_by_bid[b_int] = int(chosen[-1])
+                else:
+                    categories[action_idx] = _TIMING_CUT
+                    if block_ids is not None:
+                        action_bids = block_ids[action_idx]
+                        for b_val in np.unique(action_bids[action_bids >= 0]):
+                            b_int = int(b_val)
+                            chosen = action_idx[action_bids == b_int]
+                            if len(chosen):
+                                last_action_by_bid[b_int] = int(chosen[-1])
+            if (
+                cut_post_code is not None
+                and block_ids is not None
+                and last_action_by_bid
+            ):
+                post_idx = np.flatnonzero(
+                    (~event_mask)
+                    & (roles_arr == cut_post_code)
+                    & (block_ids >= 0)
+                )
+                if len(post_idx):
+                    post_bids = block_ids[post_idx]
+                    for b_val in np.unique(post_bids):
+                        b_int = int(b_val)
+                        last_act = last_action_by_bid.get(b_int)
+                        if last_act is None:
+                            continue
+                        chosen = post_idx[
+                            (post_bids == b_int) & (post_idx < last_act)
+                        ]
+                        if len(chosen):
+                            categories[chosen] = _TIMING_CUT
+
+    categories[event_mask] = _TIMING_EVENT
+    return categories
+
+
 def _write_timing(
     path: Path, arrays: dict[str, np.ndarray],
     static: dict[str, np.ndarray], dt: float,
@@ -1396,8 +1572,13 @@ def _write_timing(
         "trajectory_rows": int(np.count_nonzero(~event_mask)),
         "event_rows_ignored": int(np.count_nonzero(event_mask)),
     }
-    if "timing_category" in arrays:
-        category_rows = arrays["timing_category"][~event_mask]
+    timing_categories = (
+        arrays["timing_category"]
+        if "timing_category" in arrays
+        else _infer_timing_categories(arrays, static)
+    )
+    if timing_categories is not None:
+        category_rows = timing_categories[~event_mask]
         durations = np.bincount(
             category_rows[1:].astype(np.int64, copy=False),
             minlength=_TIMING_EVENT + 1,

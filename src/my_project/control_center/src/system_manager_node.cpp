@@ -181,11 +181,35 @@ public:
       });
 
     planned_traj_sub_ = create_subscription<TrajectoryPoint>(
-      "/planned_trajectory", 10,
+      "/planned_trajectory", rclcpp::QoS(2000).reliable(),
       [this](TrajectoryPoint::SharedPtr msg) {
         std::lock_guard<std::mutex> lk(mutex_);
+        while (!traj_queue_.empty() && traj_queue_.back().seq >= msg->seq) {
+          traj_queue_.pop_back();
+        }
         traj_queue_.push_back(*msg);
         trim_queue(traj_queue_, static_cast<size_t>(traj_queue_limit_));
+      });
+
+    print_test_cmd_sub_ = create_subscription<std_msgs::msg::String>(
+      "/print_test/rsi_command",
+      rclcpp::QoS(10).reliable(),
+      [this](std_msgs::msg::String::SharedPtr msg) {
+        if (msg->data == "RESET") {
+          std::lock_guard<std::mutex> lk(mutex_);
+          traj_queue_.clear();
+          event_queue_.clear();
+          last_triggered_event_.reset();
+          timing_plan_.reset();
+          print_time_cache_valid_ = false;
+          print_time_trajectory_elapsed_s_ = 0.0F;
+          triggered_tool_change_count_ = 0;
+          last_tool_change_start_ = rclcpp::Time();
+          last_counted_tool_change_key_.clear();
+          reset_quantified_event_clock();
+          awaiting_post_reset_seq_ = last_hb_.has_value();
+          reset_prev_seq_ = last_hb_ ? last_hb_->seq_used : 0;
+        }
       });
 
     timing_plan_sub_ = create_subscription<PrintTimingPlan>(
@@ -194,6 +218,7 @@ public:
         std::lock_guard<std::mutex> lk(mutex_);
         timing_plan_ = *msg;
         print_time_cache_valid_ = false;
+        print_time_trajectory_elapsed_s_ = 0.0F;
         triggered_tool_change_count_ = 0;
         last_tool_change_start_ = rclcpp::Time();
         last_counted_tool_change_key_.clear();
@@ -295,10 +320,16 @@ private:
     // 轨迹：基于心跳seq对齐
     bool has_seq = last_hb_.has_value();
     uint32_t seq_used = has_seq ? last_hb_->seq_used : 0;
-    while (has_seq && !traj_queue_.empty() && traj_queue_.front().seq < seq_used) {
+    if (awaiting_post_reset_seq_ && has_seq && !traj_queue_.empty()) {
+      if (seq_used <= traj_queue_.front().seq || seq_used < reset_prev_seq_) {
+        awaiting_post_reset_seq_ = false;
+      }
+    }
+    const bool can_align_traj = has_seq && !awaiting_post_reset_seq_;
+    while (can_align_traj && !traj_queue_.empty() && traj_queue_.front().seq < seq_used) {
       traj_queue_.pop_front();
     }
-    if (has_seq && !traj_queue_.empty() && traj_queue_.front().seq == seq_used) {
+    if (can_align_traj && !traj_queue_.empty() && traj_queue_.front().seq == seq_used) {
       out.current_traj = traj_queue_.front();
       out.current_traj_valid = true;
       if (traj_queue_.size() >= 2) {
@@ -376,9 +407,11 @@ private:
     out.print_time_valid = false;
     out.print_time_waiting_for_event = !pending_timed_events_.empty();
 
-    if (out.current_traj_valid && out.current_traj.planned_time_valid &&
-      timing_plan_ && timing_plan_->valid)
-    {
+    const bool traj_row_invalid =
+      out.current_traj_valid && !out.current_traj.planned_time_valid;
+    if (traj_row_invalid || !timing_plan_ || !timing_plan_->valid) {
+      print_time_cache_valid_ = false;
+    } else {
       const float trajectory_total =
         std::max(0.0F, timing_plan_->planned_total_time_s);
       const float tool_change_total =
@@ -397,6 +430,7 @@ private:
         print_time_tool_change_count_);
       if (new_run) {
         print_time_cache_valid_ = false;
+        print_time_trajectory_elapsed_s_ = 0.0F;
         triggered_tool_change_count_ = 0;
         last_tool_change_start_ = rclcpp::Time();
         last_counted_tool_change_key_.clear();
@@ -430,8 +464,11 @@ private:
         }
         tool_change_elapsed = std::clamp(
           tool_change_elapsed, 0.0F, tool_change_total);
+        const float raw_trajectory_elapsed = out.current_traj_valid ?
+          out.current_traj.planned_time_s :
+          (print_time_cache_valid_ ? print_time_trajectory_elapsed_s_ : 0.0F);
         const float trajectory_elapsed = std::clamp(
-          out.current_traj.planned_time_s, 0.0F, trajectory_total);
+          raw_trajectory_elapsed, 0.0F, trajectory_total);
         float current_cut_elapsed = 0.0F;
         float current_protocol_elapsed = 0.0F;
         float current_cut_budget_used = 0.0F;
@@ -460,6 +497,7 @@ private:
           (tool_change_total - tool_change_elapsed) + cut_remaining;
         print_time_plan_total_s_ = plan_total;
         print_time_total_s_ = elapsed + remaining;
+        print_time_trajectory_elapsed_s_ = trajectory_elapsed;
         print_time_elapsed_s_ = elapsed;
         print_time_remaining_s_ = remaining;
         print_time_trajectory_total_s_ = trajectory_total;
@@ -525,6 +563,7 @@ private:
   rclcpp::Publisher<UiStatus>::SharedPtr ui_pub_;
 
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr cmd_sub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr print_test_cmd_sub_;
 
   rclcpp::Subscription<KukaStatus>::SharedPtr kuka_sub_;
   rclcpp::Subscription<RsiHeartBeat>::SharedPtr hb_sub_;
@@ -559,6 +598,7 @@ private:
   bool print_time_cache_valid_{false};
   float print_time_total_s_{0.0F};
   float print_time_plan_total_s_{0.0F};
+  float print_time_trajectory_elapsed_s_{0.0F};
   float print_time_elapsed_s_{0.0F};
   float print_time_remaining_s_{0.0F};
   float print_time_trajectory_total_s_{0.0F};
@@ -588,6 +628,8 @@ private:
   double completed_protocol_wait_s_{0.0};
   double consumed_cut_budget_s_{0.0};
   rclcpp::Time print_time_last_update_;
+  bool awaiting_post_reset_seq_{false};
+  uint32_t reset_prev_seq_{0};
   std::string system_command_;   // 当前系统命令状态: "PAUSED" / "ABORTING" / "ABORTED" / ""
 };
 

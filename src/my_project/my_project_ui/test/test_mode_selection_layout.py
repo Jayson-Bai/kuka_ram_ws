@@ -388,6 +388,8 @@ def test_formal_print_remaining_time_is_low_frequency_and_formatted_in_ui():
     assert "时间估计 --" in ui_src
     assert '"cut_fixed_time_s"' not in ui_src
     assert '"tool_change_fixed_time_s", "15.0"' in ui_src
+    assert "self._print_time_widget" in ui_src
+    assert "mode in (_MODE_PAGE_PRINT, _MODE_PAGE_TEST)" in ui_src
 
 
 def test_print_duration_formatter_handles_hours_and_invalid_values():

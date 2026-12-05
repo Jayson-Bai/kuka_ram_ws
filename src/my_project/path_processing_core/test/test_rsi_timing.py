@@ -105,3 +105,83 @@ def test_stationary_prime_or_retract_uses_length_over_speed_as_rsi_time(tmp_path
         assert data["e"][wait_rows][-1] == -10.0
 
     assert summary["planned_wait_time_s"] == pytest.approx(2.0)
+
+
+@pytest.mark.parametrize("storage_mode", ["memory", "disk"])
+def test_local_injection_writes_full_v3_timing_when_source_lacks_timing_category(
+    tmp_path, storage_mode,
+):
+    from path_processing_core.local_injector import inject_npz
+    from test_minimal_dual_material_equivalence import _commands
+
+    base = tmp_path / "base.npz"
+    stripped = tmp_path / "external_slicer_core.npz"
+    ref_out = tmp_path / "ref_injected.npz"
+    stripped_out = tmp_path / "stripped_injected.npz"
+
+    export_npz(
+        _commands(),
+        str(base),
+        dt=0.004,
+        default_feed_mm_s=20.0,
+        enable_extrude_wait=True,
+        tool_offset=(0.0, 0.0, 0.0),
+        resin_z_print_compensation_mm=0.0,
+        tool_change_safe_lift_mm=20.0,
+        cut_lift_mm=20.0,
+        external_npz_cut_absolute_e=True,
+    )
+    with np.load(base, allow_pickle=False) as data:
+        payload = {
+            key: data[key]
+            for key in data.files
+            if key not in (
+                "timing_category",
+                "timing_category_vocab_keys",
+                "timing_category_vocab_vals",
+            )
+        }
+    np.savez_compressed(stripped, **payload)
+
+    params = dict(
+        tool_offset=(-0.34, -0.24, 3.25),
+        resin_z_print_compensation_mm=-34.0,
+        tool_change_safe_lift_mm=10.0,
+        cut_lift_mm=12.5,
+        cut_retract_delay_s=0.5,
+        cut_travel_delay_s=1.0,
+        storage_mode=storage_mode,
+    )
+    inject_npz(base, ref_out, **params)
+    inject_npz(stripped, stripped_out, **params)
+
+    ref_timing = json.loads(ref_out.with_suffix(".timing.json").read_text(encoding="utf-8"))
+    actual_timing = json.loads(
+        stripped_out.with_suffix(".timing.json").read_text(encoding="utf-8")
+    )
+
+    assert actual_timing["version"] == 3
+    for key in (
+        "total_planned_time_s",
+        "planned_print_motion_time_s",
+        "planned_travel_time_s",
+        "planned_wait_time_s",
+        "planned_cut_time_s",
+        "cut_firmware_time_s",
+        "planned_cut_firmware_time_s",
+        "planned_cut_blocking_wait_time_s",
+        "planned_cut_overlap_time_s",
+    ):
+        assert actual_timing[key] == pytest.approx(ref_timing[key], abs=1e-6), key
+    for key in (
+        "planned_cut_count",
+        "planned_tool_change_count",
+        "planned_unquantified_event_count",
+        "cut_sync_trigger_seqs",
+    ):
+        assert actual_timing[key] == ref_timing[key], key
+    assert actual_timing["cut_sync_waits_s"] == pytest.approx(
+        ref_timing["cut_sync_waits_s"], abs=1e-6
+    )
+    with np.load(stripped_out, allow_pickle=False) as out_data:
+        assert "timing_category" not in out_data.files
