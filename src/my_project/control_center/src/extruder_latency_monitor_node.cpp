@@ -29,6 +29,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <deque>
 #include <limits>
@@ -865,6 +866,7 @@ private:
 
 int main(int argc, char ** argv)
 {
+  std::signal(SIGPIPE, SIG_IGN);
   rclcpp::init(argc, argv);
   rclcpp::spin(std::make_shared<ExtruderLatencyMonitorNode>());
   rclcpp::shutdown();

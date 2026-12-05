@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
@@ -336,9 +337,11 @@ private:
 
 int main(int argc, char ** argv)
 {
+  std::signal(SIGPIPE, SIG_IGN);
   rclcpp::init(argc, argv);
   auto node = std::make_shared<RuntimeLoggerNode>();
   rclcpp::spin(node);
+  node.reset();
   rclcpp::shutdown();
   return 0;
 }

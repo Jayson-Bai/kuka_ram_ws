@@ -167,7 +167,7 @@ LAUNCH_PARAMS = [
 ]
 
 _LAUNCH_DEFAULTS = {p[0]: p[1] for p in LAUNCH_PARAMS}
-_LAUNCH_GROUPS_ORDER = ["中心节点", "RSI 节点", "UART 节点", "系统管理器", "延迟监控"]
+_LAUNCH_GROUPS_ORDER = ["中心节点", "RSI 节点", "UART 节点", "系统管理器", "延迟监控", "运行日志"]
 _MODE_PAGE_SELECT = "select"
 _MODE_PAGE_TEST = "test"
 _MODE_PAGE_PRINT = "print"
@@ -221,6 +221,7 @@ class _LaunchSettingsDialog(QtWidgets.QDialog):
             "UART 节点": "#1b6e3c",
             "系统管理器": "#7b1fa2",
             "延迟监控": "#0f766e",
+            "运行日志": "#374151",
         }
 
         for group_name in _LAUNCH_GROUPS_ORDER:
@@ -253,7 +254,7 @@ class _LaunchSettingsDialog(QtWidgets.QDialog):
                 label.setToolTip(description)
                 label.setStyleSheet("color: #444444; font-size: 12px;")
 
-                if param_name == "kuka_status_raw":
+                if param_name in ("kuka_status_raw", "runtime_log_enabled"):
                     widget = QtWidgets.QCheckBox(description)
                     widget.setChecked(current_val.lower() == "true")
                     form.addRow(label, widget)
@@ -1460,13 +1461,15 @@ class _UiStatusWidget(QtWidgets.QWidget):
         self._print_progress_bar.setTextVisible(False)
         self._print_progress_bar.setFixedWidth(160)
         self._print_progress_bar.setFixedHeight(14)
+        layer_progress_layout.addWidget(self._print_progress_label)
+        layer_progress_layout.addWidget(self._print_progress_bar)
         self._print_time_label = QtWidgets.QLabel("时间估计 --")
         self._print_time_label.setObjectName("printTimeLabel")
         self._print_time_label.setAlignment(
-            QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter)
+            QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
         self._print_time_label.setMinimumWidth(250)
-        progress_summary_layout.addWidget(self._print_progress_label)
-        progress_summary_layout.addWidget(self._print_progress_bar)
+        progress_summary_layout.addStretch(1)
+        progress_summary_layout.addWidget(self._print_progress_widget)
         progress_summary_layout.addWidget(self._print_time_label)
         progress_layout.addLayout(progress_summary_layout)
         self._print_time_breakdown_label = QtWidgets.QLabel("可量化构成 --")
@@ -3399,14 +3402,6 @@ class _UiStatusWidget(QtWidgets.QWidget):
         ), 2)
         print_test_layout.addLayout(action_columns)
 
-        self._runtime_log_check = QtWidgets.QCheckBox(
-            "实时写盘运行日志（下次启动生效）")
-        self._runtime_log_check.setObjectName("chkRuntimeLog")
-        self._runtime_log_check.setChecked(False)
-        self._runtime_log_check.setToolTip(
-            "控制 runtime_logger 及 RSI、UART、延迟监控的白名单运行日志写盘。"
-            "默认不写盘；此开关为启动参数，修改后需重新启动节点。")
-
         self._test_status = QtWidgets.QLabel("未进入测试。")
         self._test_status.setObjectName("fieldLabel")
         self._test_status.setWordWrap(True)
@@ -3504,6 +3499,20 @@ class _UiStatusWidget(QtWidgets.QWidget):
         active_policy_row.addWidget(self._active_dispatch_policy_label, 1)
         launch_inner.addLayout(active_policy_row)
 
+        runtime_log_row = QtWidgets.QHBoxLayout()
+        runtime_log_row.setSpacing(8)
+        self._runtime_log_check = QtWidgets.QCheckBox(
+            "实时写盘运行日志（下次启动生效）")
+        self._runtime_log_check.setObjectName("chkRuntimeLog")
+        self._runtime_log_check.setChecked(False)
+        self._runtime_log_check.setCursor(QtCore.Qt.PointingHandCursor)
+        self._runtime_log_check.setToolTip(
+            "启动前勾选以开启 runtime_logger 及 RSI、UART、延迟监控的白名单运行日志实时写盘。"
+            "默认不勾选（不创建运行日志目录、不写盘）；此开关为启动参数，运行中不可切换。")
+        runtime_log_row.addWidget(self._runtime_log_check)
+        runtime_log_row.addStretch(1)
+        launch_inner.addLayout(runtime_log_row)
+
         self._export_box = export_box
         self._launch_box = launch_box
         self._print_test_box = print_test_box
@@ -3517,7 +3526,6 @@ class _UiStatusWidget(QtWidgets.QWidget):
         col2_layout.addWidget(control_box)
         col2_layout.addWidget(latency_box)
         col2_layout.addStretch(1)
-        col2_layout.addWidget(self._runtime_log_check)
 
         layout.addLayout(col0_layout, 1, 0)
         layout.addLayout(col1_layout, 1, 1)
@@ -6305,6 +6313,7 @@ class MyProjectUiPlugin(Plugin):
         if dialog.exec_() == QtWidgets.QDialog.Accepted:
             self._launch_params.update(dialog.get_params())
             self._sync_dispatch_policy_selector()
+            self._sync_runtime_log_checkbox()
 
     def _update_active_dispatch_policy_label(self, policy, running=False):
         suffix = "（运行中）" if running else "（下次启动生效）"
@@ -6329,6 +6338,19 @@ class MyProjectUiPlugin(Plugin):
             and self._launch_process.poll() is None
         )
         self._update_active_dispatch_policy_label(policy, running=running)
+
+    def _sync_runtime_log_checkbox(self):
+        enabled = (
+            str(self._launch_params.get("runtime_log_enabled", "false"))
+            .strip()
+            .lower()
+            == "true"
+        )
+        self._launch_params["runtime_log_enabled"] = "true" if enabled else "false"
+        chk = self._widget._runtime_log_check
+        chk.blockSignals(True)
+        chk.setChecked(enabled)
+        chk.blockSignals(False)
 
     def _on_gcode_path_changed_sync(self, text):
         self._launch_params["gcode_path"] = text
@@ -6476,6 +6498,16 @@ class MyProjectUiPlugin(Plugin):
             f"启动 npz_path: {npz_launch_path}",
             f"当前界面纤维头偏置: {_format_tool_offset(cur_offset)}",
             f"当前界面树脂 Z 打印补偿: {cur_resin_z:.2f} mm",
+            (
+                "实时写盘运行日志: "
+                + (
+                    "开启（写入 runtime_logs）"
+                    if str(
+                        self._launch_params.get("runtime_log_enabled", "false")
+                    ).strip().lower() == "true"
+                    else "关闭（不写盘）"
+                )
+            ),
         ]
         try:
             print_job_metadata = _read_npz_print_job_metadata(npz_launch_path)
@@ -6605,7 +6637,15 @@ class MyProjectUiPlugin(Plugin):
         if not npz_launch_path:
             if self._widget.active_mode() == _MODE_PAGE_TEST:
                 if self._do_launch(self._test_mode_bootstrap_npz_path()):
-                    self._widget._launch_status.setText("测试模式节点已启动（等待 KUKA 首包/临时 NPZ）")
+                    runtime_log_on = (
+                        str(
+                            self._launch_params.get("runtime_log_enabled", "false")
+                        ).strip().lower() == "true"
+                    )
+                    log_state_text = "运行日志: 开启" if runtime_log_on else "运行日志: 关闭"
+                    self._widget._launch_status.setText(
+                        f"测试模式节点已启动（{log_state_text}，等待 KUKA 首包/临时 NPZ）"
+                    )
                 return
             gcode_path = self._launch_params.get("gcode_path", "").strip()
             if not gcode_path or not os.path.isfile(gcode_path):
@@ -6703,6 +6743,13 @@ class MyProjectUiPlugin(Plugin):
         if npz_launch_path and not self._launch_params.get("npz_name"):
             cmd.append(f"npz_name:={os.path.basename(str(npz_launch_path))}")
         active_policy = self._launch_params.get("dispatch_policy", "seq_bound")
+        runtime_log_on = (
+            str(self._launch_params.get("runtime_log_enabled", "false"))
+            .strip()
+            .lower()
+            == "true"
+        )
+        log_state_text = "运行日志: 开启" if runtime_log_on else "运行日志: 关闭"
         try:
             self._launch_process = subprocess.Popen(
                 cmd,
@@ -6712,9 +6759,10 @@ class MyProjectUiPlugin(Plugin):
             self._widget._btn_stop_launch.setEnabled(True)
             self._widget._btn_launch_settings.setEnabled(False)
             self._widget._dispatch_policy_combo.setEnabled(False)
+            self._widget._runtime_log_check.setEnabled(False)
             self._update_active_dispatch_policy_label(active_policy, running=True)
             self._widget._launch_status.setText(
-                f"运行中（策略: {active_policy}，等待 KUKA 首包...")
+                f"运行中（策略: {active_policy}，{log_state_text}，等待 KUKA 首包...）")
             self._widget._launch_status.setStyleSheet(
                 "color: #1b6e3c; font-weight: 700; font-size: 13px;"
             )
@@ -6746,6 +6794,7 @@ class MyProjectUiPlugin(Plugin):
         self._widget._btn_stop_launch.setEnabled(False)
         self._widget._btn_launch_settings.setEnabled(True)
         self._widget._dispatch_policy_combo.setEnabled(True)
+        self._widget._runtime_log_check.setEnabled(True)
         self._update_active_dispatch_policy_label(
             self._launch_params.get("dispatch_policy", "seq_bound"),
             running=False)
@@ -6764,6 +6813,7 @@ class MyProjectUiPlugin(Plugin):
             self._widget._btn_stop_launch.setEnabled(False)
             self._widget._btn_launch_settings.setEnabled(True)
             self._widget._dispatch_policy_combo.setEnabled(True)
+            self._widget._runtime_log_check.setEnabled(True)
             self._update_active_dispatch_policy_label(
                 self._launch_params.get("dispatch_policy", "seq_bound"),
                 running=False)

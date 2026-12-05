@@ -1,6 +1,6 @@
 ## 实时运行日志
 
-rqt 右下角的“实时写盘运行日志”复选框控制 `runtime_log_enabled`。默认不勾选，即不创建运行日志会话、不写盘。勾选后仅在下一次启动节点时生效，日志写入 `runtime_log_root`（默认 `$HOME/kuka_ram_ws/data/runtime_logs`）。该开关同时作用于 runtime logger、RSI、UART 和延迟监控；旧的 UI 内存诊断日志导出已移除。
+rqt “启动”区域中的“实时写盘运行日志（下次启动生效）”复选框（及启动设置中的“运行日志”分组）控制 `runtime_log_enabled`。默认不勾选，即不创建运行日志会话、不写盘。勾选后仅在下一次启动节点时生效，运行中不可切换；日志写入 `runtime_log_root`（默认 `$HOME/kuka_ram_ws/data/runtime_logs`）。该开关同时作用于 runtime logger、RSI、UART 和延迟监控；旧的 UI 内存诊断日志导出已移除。
 
 ## 默认启动顺序
 

@@ -30,6 +30,7 @@
 #include <atomic>
 #include <cmath>
 #include <cctype>
+#include <csignal>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -367,6 +368,10 @@ public:
     }
     int reuse = 1;
     setsockopt(sockfd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    timeval rcv_tv{};
+    rcv_tv.tv_sec = 0;
+    rcv_tv.tv_usec = 100000;
+    setsockopt(sockfd_, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
     sockaddr_in local{};
     local.sin_family = AF_INET;
     local.sin_port = htons(local_port_);
@@ -1323,6 +1328,7 @@ private:
 
 int main(int argc, char ** argv)
 {
+  std::signal(SIGPIPE, SIG_IGN);
   rclcpp::init(argc, argv);
   rclcpp::spin(std::make_shared<RSINode>());
   rclcpp::shutdown();

@@ -61,20 +61,22 @@ def test_left_column_keeps_system_status_first_and_logs_stretch_to_shared_bottom
         "col1_layout.addWidget(uart_log_box)")
 
 
-def test_runtime_log_checkbox_is_standalone_at_right_column_bottom():
+def test_runtime_log_checkbox_is_exposed_inside_launch_box():
     src = _source()
 
     print_test_section = src.split(
         '        # ======== Print Test', 1)[1].split(
         '        # ======== Launch Control', 1)[0]
+    launch_section = src.split(
+        '        # ======== Launch Control', 1)[1].split(
+        '        # Add all boxes to col2_layout in the desired order', 1)[0]
     col2_section = src.split('        # Add all boxes to col2_layout in the desired order', 1)[
         1].split('        layout.addLayout(col0_layout, 1, 0)', 1)[0]
-    assert 'self._runtime_log_check = QtWidgets.QCheckBox(' in src
+    assert 'self._runtime_log_check = QtWidgets.QCheckBox(' in launch_section
+    assert 'launch_inner.addLayout(runtime_log_row)' in launch_section
     assert 'print_test_layout.addWidget(self._runtime_log_check)' not in print_test_section
+    assert 'col2_layout.addWidget(self._runtime_log_check)' not in col2_section
     assert 'col2_layout.addStretch(1)' in col2_section
-    assert 'col2_layout.addWidget(self._runtime_log_check)' in col2_section
-    assert col2_section.index('col2_layout.addStretch(1)') < col2_section.index(
-        'col2_layout.addWidget(self._runtime_log_check)')
 
 
 def test_rsi_and_uart_log_boxes_are_dynamically_resized_while_system_status_is_fixed():

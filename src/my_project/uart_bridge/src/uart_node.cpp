@@ -36,7 +36,9 @@
 #include <runtime_logging_core/whitelist.hpp>
 
 #include <boost/asio.hpp>
+#include <poll.h>
 #include <array>
+#include <csignal>
 #include <thread>
 #include <atomic>
 #include <chrono>
@@ -626,6 +628,26 @@ private:
   {
     std::array<char, 256> buf{};
     while (rclcpp::ok() && running_.load()) {
+      if (!serial_.is_open()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        continue;
+      }
+      pollfd pfd{};
+      pfd.fd = serial_.native_handle();
+      pfd.events = POLLIN;
+      const int ready = ::poll(&pfd, 1, 100);
+      if (ready == 0) {
+        continue;
+      }
+      if (ready < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        break;
+      }
+      if (!rclcpp::ok() || !running_.load()) {
+        break;
+      }
       boost::system::error_code ec;
       std::size_t n = serial_.read_some(boost::asio::buffer(buf), ec);
       if (ec) {
@@ -1179,9 +1201,11 @@ private:
 
 int main(int argc, char ** argv)
 {
+  std::signal(SIGPIPE, SIG_IGN);
   rclcpp::init(argc, argv);
   auto node = std::make_shared<UartNode>();
   rclcpp::spin(node);
+  node.reset();
   rclcpp::shutdown();
   return 0;
 }
