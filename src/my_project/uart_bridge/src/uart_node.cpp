@@ -208,6 +208,8 @@ public:
       "speed_adaptive_deadband_mm_s", 0.8, speed_adaptive_descriptor);
     speed_adaptive_cfg_.max_v_mm_s = declare_parameter<double>(
       "speed_adaptive_max_v_mm_s", 17.0, speed_adaptive_descriptor);
+    speed_adaptive_cfg_.max_v_tool2_mm_s = declare_parameter<double>(
+      "speed_adaptive_max_v_tool2_mm_s", 0.0, speed_adaptive_descriptor);
     speed_adaptive_cfg_.dt_max_s = declare_parameter<double>(
       "speed_adaptive_dt_max_s", 0.05, speed_adaptive_descriptor);
     const auto speed_adaptive_stationary_e_mode = declare_parameter<std::string>(
@@ -237,13 +239,15 @@ public:
         get_logger(),
         "UART dispatch policy: speed_adaptive "
         "(rho1=%.3f, rho2=%.3f, mode=%s, alpha=%.2f, deadband=%.2f mm/s, "
-        "vmax=%.1f mm/s, dt_max=%.3f s, stationary=%s)",
+        "vmax=%.1f mm/s, vmax_t2=%.1f mm/s, dt_max=%.3f s, stationary=%s)",
         speed_adaptive_cfg_.rho_tool1,
         speed_adaptive_cfg_.rho_tool2,
         uart_bridge::speed_adaptive_filter_mode_name(speed_adaptive_cfg_.filter_mode),
         speed_adaptive_cfg_.ema_alpha,
         speed_adaptive_cfg_.deadband_mm_s,
         speed_adaptive_cfg_.max_v_mm_s,
+        (speed_adaptive_cfg_.max_v_tool2_mm_s > 0.0) ?
+        speed_adaptive_cfg_.max_v_tool2_mm_s : speed_adaptive_cfg_.max_v_mm_s,
         speed_adaptive_cfg_.dt_max_s,
         uart_bridge::speed_adaptive_stationary_mode_name(
           speed_adaptive_cfg_.stationary_e_mode));

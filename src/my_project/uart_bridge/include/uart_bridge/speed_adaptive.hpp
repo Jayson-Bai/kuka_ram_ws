@@ -36,6 +36,8 @@ struct SpeedAdaptiveConfig
   double ema_alpha{0.25};
   double deadband_mm_s{0.8};
   double max_v_mm_s{17.0};
+  // Optional independent velocity clamp for resin (tool2); 0.0 inherits max_v_mm_s.
+  double max_v_tool2_mm_s{0.0};
   double dt_max_s{0.05};
   SpeedAdaptiveStationaryMode stationary_e_mode{SpeedAdaptiveStationaryMode::Passthrough};
 };

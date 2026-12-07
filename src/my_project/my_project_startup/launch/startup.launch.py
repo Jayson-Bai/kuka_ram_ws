@@ -99,6 +99,8 @@ def generate_launch_description():
     speed_adaptive_ema_alpha = LaunchConfiguration("speed_adaptive_ema_alpha")
     speed_adaptive_deadband_mm_s = LaunchConfiguration("speed_adaptive_deadband_mm_s")
     speed_adaptive_max_v_mm_s = LaunchConfiguration("speed_adaptive_max_v_mm_s")
+    speed_adaptive_max_v_tool2_mm_s = LaunchConfiguration(
+        "speed_adaptive_max_v_tool2_mm_s")
     speed_adaptive_dt_max_s = LaunchConfiguration("speed_adaptive_dt_max_s")
     speed_adaptive_stationary_e_mode = LaunchConfiguration(
         "speed_adaptive_stationary_e_mode")
@@ -147,8 +149,10 @@ def generate_launch_description():
             "extrude_scale": ParameterValue(extrude_scale, value_type=float),
             "extrusion_wire_mode": extrusion_wire_mode,
             "dispatch_policy": dispatch_policy,
-            "uniform_rate_tool1_mm_per_s": uniform_rate_tool1_mm_per_s,
-            "uniform_rate_tool2_mm_per_s": uniform_rate_tool2_mm_per_s,
+            "uniform_rate_tool1_mm_per_s": ParameterValue(
+                uniform_rate_tool1_mm_per_s, value_type=float),
+            "uniform_rate_tool2_mm_per_s": ParameterValue(
+                uniform_rate_tool2_mm_per_s, value_type=float),
             "speed_adaptive_rho_tool1": ParameterValue(
                 speed_adaptive_rho_tool1, value_type=float),
             "speed_adaptive_rho_tool2": ParameterValue(
@@ -161,6 +165,8 @@ def generate_launch_description():
                 speed_adaptive_deadband_mm_s, value_type=float),
             "speed_adaptive_max_v_mm_s": ParameterValue(
                 speed_adaptive_max_v_mm_s, value_type=float),
+            "speed_adaptive_max_v_tool2_mm_s": ParameterValue(
+                speed_adaptive_max_v_tool2_mm_s, value_type=float),
             "speed_adaptive_dt_max_s": ParameterValue(
                 speed_adaptive_dt_max_s, value_type=float),
             "speed_adaptive_stationary_e_mode": ParameterValue(
@@ -268,6 +274,8 @@ def generate_launch_description():
                 speed_adaptive_deadband_mm_s, value_type=str),
             "speed_adaptive_max_v_mm_s": ParameterValue(
                 speed_adaptive_max_v_mm_s, value_type=str),
+            "speed_adaptive_max_v_tool2_mm_s": ParameterValue(
+                speed_adaptive_max_v_tool2_mm_s, value_type=str),
             "speed_adaptive_rho_tool1": ParameterValue(
                 speed_adaptive_rho_tool1, value_type=str),
             "speed_adaptive_rho_tool2": ParameterValue(
@@ -543,6 +551,11 @@ def generate_launch_description():
             "speed_adaptive_max_v_mm_s",
             default_value="17.0",
             description="speed_adaptive 单拍速度上限钳位（mm/s），默认 17.0 以满足 1800 sps 安全上限。",
+        ),
+        DeclareLaunchArgument(
+            "speed_adaptive_max_v_tool2_mm_s",
+            default_value="0.0",
+            description="speed_adaptive 树脂(tool2)独立速度上限（mm/s）；0.0 表示沿用 speed_adaptive_max_v_mm_s。",
         ),
         DeclareLaunchArgument(
             "speed_adaptive_dt_max_s",

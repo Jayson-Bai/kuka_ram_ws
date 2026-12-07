@@ -147,8 +147,10 @@ def test_startup_launch_passes_extrusion_wire_mode_only_to_uart_node():
     assert uart_node.count(uart_parameter) == 1
 
     assert '"dispatch_policy": dispatch_policy,' in uart_node
-    assert '"uniform_rate_tool1_mm_per_s": uniform_rate_tool1_mm_per_s,' in uart_node
-    assert '"uniform_rate_tool2_mm_per_s": uniform_rate_tool2_mm_per_s,' in uart_node
+    assert '"uniform_rate_tool1_mm_per_s": ParameterValue(' in uart_node
+    assert '"uniform_rate_tool2_mm_per_s": ParameterValue(' in uart_node
+    assert "uniform_rate_tool1_mm_per_s, value_type=float" in uart_node
+    assert "uniform_rate_tool2_mm_per_s, value_type=float" in uart_node
     for sa_param in (
         "speed_adaptive_rho_tool1",
         "speed_adaptive_rho_tool2",
@@ -156,6 +158,7 @@ def test_startup_launch_passes_extrusion_wire_mode_only_to_uart_node():
         "speed_adaptive_ema_alpha",
         "speed_adaptive_deadband_mm_s",
         "speed_adaptive_max_v_mm_s",
+        "speed_adaptive_max_v_tool2_mm_s",
         "speed_adaptive_dt_max_s",
         "speed_adaptive_stationary_e_mode",
     ):
@@ -167,8 +170,8 @@ def test_startup_launch_passes_extrusion_wire_mode_only_to_uart_node():
         '        DeclareLaunchArgument(\n            "extrude_scale",',
         '        DeclareLaunchArgument(\n            "abort_lift_mm",',
     )
-    # extrusion_wire_mode plus policy, two uniform rates, and eight speed_adaptive params
-    assert extrude_to_abort_arguments.count("DeclareLaunchArgument(") == 12
+    # extrusion_wire_mode plus policy, two uniform rates, and nine speed_adaptive params
+    assert extrude_to_abort_arguments.count("DeclareLaunchArgument(") == 13
     assert re.search(
         r'DeclareLaunchArgument\(\s*"extrusion_wire_mode",\s*'
         r'default_value="canonical_v1",\s*'
@@ -292,6 +295,7 @@ def test_speed_adaptive_parameters_are_read_only_and_wired_into_heartbeat_and_re
         "speed_adaptive_ema_alpha",
         "speed_adaptive_deadband_mm_s",
         "speed_adaptive_max_v_mm_s",
+        "speed_adaptive_max_v_tool2_mm_s",
         "speed_adaptive_dt_max_s",
         "speed_adaptive_stationary_e_mode",
     ):
@@ -342,6 +346,7 @@ def test_speed_adaptive_parameters_are_read_only_and_wired_into_heartbeat_and_re
         "speed_adaptive_ema_alpha",
         "speed_adaptive_deadband_mm_s",
         "speed_adaptive_max_v_mm_s",
+        "speed_adaptive_max_v_tool2_mm_s",
         "speed_adaptive_rho_tool1",
         "speed_adaptive_rho_tool2",
         "uniform_rate_tool1_mm_per_s",

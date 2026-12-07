@@ -426,4 +426,49 @@ TEST(SpeedAdaptiveController, ResetAndPauseRecoveryAndStampFallbackAndInvalidPos
   EXPECT_DOUBLE_EQ(after_reset.e_abs, 0.0);
 }
 
+TEST(SpeedAdaptiveTest, PerToolResinMaxVClampsIndependentlyOfFiber) {
+  uart_bridge::SpeedAdaptiveConfig cfg{};
+  cfg.filter_mode = uart_bridge::SpeedAdaptiveFilterMode::RawNorm;
+  cfg.rho_tool1 = 1.0;
+  cfg.rho_tool2 = 0.395;
+  cfg.max_v_mm_s = 17.0;
+  cfg.max_v_tool2_mm_s = 34.0;
+  EXPECT_NO_THROW(uart_bridge::validate_speed_adaptive_config(cfg));
+
+  uart_bridge::SpeedAdaptiveController ctrl(cfg);
+  // Seed resin and fiber at origin.
+  ctrl.step(make_input(
+      uart_bridge::kResinToolId, 1, 0.0, 0.0, 0.0, 0.0, uart_bridge::kMoveTypePrint));
+  ctrl.step(make_input(
+      uart_bridge::kFiberToolId, 1, 0.0, 0.0, 0.0, 0.0, uart_bridge::kMoveTypePrint));
+
+  // 20 mm/s step (0.08 mm / 4 ms): resin passes unclamped, fiber clamps to 17 mm/s.
+  const auto r20 = ctrl.step(
+    make_input(uart_bridge::kResinToolId, 2, 0.0, 0.08, 0.0, 0.0, uart_bridge::kMoveTypePrint));
+  const auto f20 = ctrl.step(
+    make_input(uart_bridge::kFiberToolId, 2, 0.0, 0.08, 0.0, 0.0, uart_bridge::kMoveTypePrint));
+  EXPECT_NEAR(r20.v_tcp_eff_mm_s, 20.0, 1e-6);
+  EXPECT_NEAR(r20.e_abs, 0.395 * 20.0 * 0.004, 1e-9);
+  EXPECT_NEAR(f20.v_tcp_eff_mm_s, 17.0, 1e-6);
+  EXPECT_NEAR(f20.e_abs, 1.0 * 17.0 * 0.004, 1e-9);
+
+  // 50 mm/s spike (0.20 mm / 4 ms): resin clamps to 34 mm/s.
+  const auto r50 = ctrl.step(
+    make_input(uart_bridge::kResinToolId, 3, 0.0, 0.28, 0.0, 0.0, uart_bridge::kMoveTypePrint));
+  EXPECT_NEAR(r50.v_tcp_eff_mm_s, 34.0, 1e-6);
+
+  // Negative resin clamp must be rejected.
+  cfg.max_v_tool2_mm_s = -1.0;
+  EXPECT_THROW(uart_bridge::validate_speed_adaptive_config(cfg), std::runtime_error);
+
+  // Zero resin clamp inherits max_v_mm_s for backward compatibility.
+  cfg.max_v_tool2_mm_s = 0.0;
+  uart_bridge::SpeedAdaptiveController inherit_ctrl(cfg);
+  inherit_ctrl.step(make_input(
+      uart_bridge::kResinToolId, 1, 0.0, 0.0, 0.0, 0.0, uart_bridge::kMoveTypePrint));
+  const auto r_inh = inherit_ctrl.step(
+    make_input(uart_bridge::kResinToolId, 2, 0.0, 0.08, 0.0, 0.0, uart_bridge::kMoveTypePrint));
+  EXPECT_NEAR(r_inh.v_tcp_eff_mm_s, 17.0, 1e-6);
+}
+
 }  // namespace

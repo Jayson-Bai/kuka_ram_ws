@@ -92,6 +92,8 @@ public:
       declare_parameter<std::string>("speed_adaptive_deadband_mm_s", "");
     speed_adaptive_max_v_mm_s_ =
       declare_parameter<std::string>("speed_adaptive_max_v_mm_s", "");
+    speed_adaptive_max_v_tool2_mm_s_ =
+      declare_parameter<std::string>("speed_adaptive_max_v_tool2_mm_s", "");
     speed_adaptive_rho_tool1_ =
       declare_parameter<std::string>("speed_adaptive_rho_tool1", "");
     speed_adaptive_rho_tool2_ =
@@ -279,6 +281,7 @@ private:
     field("speed_adaptive_ema_alpha", speed_adaptive_ema_alpha_);
     field("speed_adaptive_deadband_mm_s", speed_adaptive_deadband_mm_s_);
     field("speed_adaptive_max_v_mm_s", speed_adaptive_max_v_mm_s_);
+    field("speed_adaptive_max_v_tool2_mm_s", speed_adaptive_max_v_tool2_mm_s_);
     field("speed_adaptive_rho_tool1", speed_adaptive_rho_tool1_);
     field("speed_adaptive_rho_tool2", speed_adaptive_rho_tool2_);
     field("uniform_rate_tool1_mm_per_s", uniform_rate_tool1_mm_per_s_);
@@ -311,6 +314,7 @@ private:
   std::string speed_adaptive_ema_alpha_;
   std::string speed_adaptive_deadband_mm_s_;
   std::string speed_adaptive_max_v_mm_s_;
+  std::string speed_adaptive_max_v_tool2_mm_s_;
   std::string speed_adaptive_rho_tool1_;
   std::string speed_adaptive_rho_tool2_;
   std::string uniform_rate_tool1_mm_per_s_;

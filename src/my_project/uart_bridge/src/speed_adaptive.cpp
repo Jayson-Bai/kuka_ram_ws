@@ -101,6 +101,10 @@ void validate_speed_adaptive_config(const SpeedAdaptiveConfig & cfg)
     throw std::runtime_error(
             "speed_adaptive_max_v_mm_s must be finite and > 0");
   }
+  if (!std::isfinite(cfg.max_v_tool2_mm_s) || cfg.max_v_tool2_mm_s < 0.0) {
+    throw std::runtime_error(
+            "speed_adaptive_max_v_tool2_mm_s must be finite and >= 0");
+  }
   if (!std::isfinite(cfg.dt_max_s) || !(cfg.dt_max_s > 0.0)) {
     throw std::runtime_error(
             "speed_adaptive_dt_max_s must be finite and > 0");
@@ -249,9 +253,13 @@ SpeedAdaptiveOutput SpeedAdaptiveController::step(const SpeedAdaptiveInput & in)
       vy_f = ch.vy_filt;
       vz_f = ch.vz_filt;
     }
+    const double max_v =
+      (in.tool_id == kResinToolId && cfg_.max_v_tool2_mm_s > 0.0) ?
+      cfg_.max_v_tool2_mm_s :
+      cfg_.max_v_mm_s;
     const double v_hat = std::min(
       std::sqrt(vx_f * vx_f + vy_f * vy_f + vz_f * vz_f),
-      cfg_.max_v_mm_s);
+      max_v);
     const double v_eff = (v_hat >= cfg_.deadband_mm_s) ? v_hat : 0.0;
     out.v_tcp_filt_mm_s = v_hat;
     out.v_tcp_eff_mm_s = v_eff;

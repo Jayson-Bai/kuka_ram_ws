@@ -26,6 +26,11 @@ from path_processing_core.head_calibration import (
     load_head_calibration,
     save_head_calibration,
 )
+from my_project_ui.baseline_params import (
+    AUTO_BASELINE_PARAM_KEYS,
+    estimate_baseline_params_from_npz,
+    resolve_npz_part_files,
+)
 
 
 # Share the planner calibration data root so save/load stay stable across rqt restarts.
@@ -131,6 +136,8 @@ LAUNCH_PARAMS = [
      "speed_adaptive 静止噪声速度死区 (mm/s)", "UART 节点"),
     ("speed_adaptive_max_v_mm_s", "17.0",
      "speed_adaptive 单拍速度上限钳位 (mm/s)", "UART 节点"),
+    ("speed_adaptive_max_v_tool2_mm_s", "0.0",
+     "speed_adaptive 树脂(tool2)独立速度上限 (mm/s，0.0=沿用总上限)", "UART 节点"),
     ("speed_adaptive_dt_max_s", "0.05",
      "speed_adaptive 相邻心跳最大有效 dt (s)", "UART 节点"),
     ("speed_adaptive_stationary_e_mode", "passthrough",
@@ -6171,11 +6178,18 @@ class MyProjectUiPlugin(Plugin):
         self._widget._launch_params = self._launch_params
         self._launch_process = None
         self._pending_launch = False
+        self._auto_baseline_npz_signature = None
+        self._auto_baseline_estimate = None
+        self._auto_baseline_applied_keys = set()
+        self._manual_baseline_override_keys = set()
 
         # GCode path starts empty; user can choose one when exporting or auto-matching NPZ.
 
         # Sync changes from main UI to launch params
         self._widget._gcode_path_input.textChanged.connect(self._on_gcode_path_changed_sync)
+        self._widget._selected_npz_dir_input.textChanged.connect(
+            self._on_selected_npz_changed_sync
+        )
         # Connect export signals to launch flow
         self._widget.export_finished.connect(self._on_export_finished_launcher)
 
@@ -6288,6 +6302,7 @@ class MyProjectUiPlugin(Plugin):
                 return
             results = resp.results if resp is not None else []
             if results and all(r.successful for r in results):
+                self._launch_params["extrude_scale"] = str(float(value))
                 self._widget.set_extrude_scale(value, "已应用（仅树脂增量生效）。", "#1b6e3c")
             else:
                 reason = results[0].reason if results else "提交失败"
@@ -6309,11 +6324,87 @@ class MyProjectUiPlugin(Plugin):
     # ---- Launch control ----
 
     def _on_launch_settings(self):
+        before = dict(self._launch_params)
         dialog = _LaunchSettingsDialog(self._launch_params, self._widget)
         if dialog.exec_() == QtWidgets.QDialog.Accepted:
-            self._launch_params.update(dialog.get_params())
+            updated = dialog.get_params()
+            self._launch_params.update(updated)
+            for key in AUTO_BASELINE_PARAM_KEYS:
+                if key in updated and str(updated[key]).strip() != str(before.get(key, '')).strip():
+                    self._manual_baseline_override_keys.add(key)
+                    self._auto_baseline_applied_keys.discard(key)
             self._sync_dispatch_policy_selector()
             self._sync_runtime_log_checkbox()
+            running = (
+                self._launch_process is not None
+                and self._launch_process.poll() is None
+            )
+            if not running:
+                self._sync_extrude_scale_display()
+
+    def _sync_extrude_scale_display(self):
+        raw = str(self._launch_params.get('extrude_scale', '1.0')).strip()
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return
+        if math.isfinite(val) and val > 0.0:
+            self._widget.set_extrude_scale(val)
+
+    def _npz_file_signature(self, npz_launch_path):
+        files = resolve_npz_part_files(npz_launch_path)
+        if not files:
+            return None
+        sig = []
+        for fp in files:
+            try:
+                st = fp.stat()
+            except OSError:
+                return None
+            sig.append((str(fp.resolve()), int(st.st_size), int(st.st_mtime_ns)))
+        return tuple(sig)
+
+    def _on_selected_npz_changed_sync(self, _text=None):
+        if self._launch_process is not None and self._launch_process.poll() is None:
+            return
+        npz_launch_path, _source = self._current_npz_launch_path()
+        self._sync_baseline_params_from_npz(npz_launch_path)
+
+    def _sync_baseline_params_from_npz(self, npz_launch_path=None, force=False):
+        if npz_launch_path is None:
+            npz_launch_path, _source = self._current_npz_launch_path()
+        if not npz_launch_path:
+            self._auto_baseline_npz_signature = None
+            self._auto_baseline_estimate = None
+            self._auto_baseline_applied_keys.clear()
+            self._manual_baseline_override_keys.clear()
+            return None
+        sig = self._npz_file_signature(npz_launch_path)
+        if sig is None:
+            return None
+        is_new_npz = sig != self._auto_baseline_npz_signature
+        if not is_new_npz and not force:
+            return self._auto_baseline_estimate
+        if is_new_npz:
+            self._manual_baseline_override_keys.clear()
+            self._auto_baseline_applied_keys.clear()
+        estimate = estimate_baseline_params_from_npz(npz_launch_path)
+        self._auto_baseline_npz_signature = sig
+        self._auto_baseline_estimate = estimate
+        if estimate is None:
+            return None
+        for key, value in estimate.to_launch_params().items():
+            if key not in self._manual_baseline_override_keys:
+                self._launch_params[key] = value
+                self._auto_baseline_applied_keys.add(key)
+        return estimate
+
+    def _baseline_param_source_tag(self, key):
+        if key in self._manual_baseline_override_keys:
+            return '手动设置'
+        if key in self._auto_baseline_applied_keys:
+            return 'NPZ自动识别'
+        return '默认'
 
     def _update_active_dispatch_policy_label(self, policy, running=False):
         suffix = "（运行中）" if running else "（下次启动生效）"
@@ -6543,6 +6634,42 @@ class MyProjectUiPlugin(Plugin):
                 "禁止启动: NPZ 的姿态旋转偏置、曲面任务语义或标定标识不受支持。"
             )
 
+        policy = self._launch_params.get('dispatch_policy', 'seq_bound')
+        scale_raw = str(self._launch_params.get('extrude_scale', '1.0')).strip()
+        try:
+            scale_val = float(scale_raw)
+        except ValueError:
+            scale_val = 1.0
+        lines.append(f'挤出派发策略: {policy} | 树脂挤出倍率(extrude_scale): {scale_val:.3f}')
+        if policy == 'uniform_feedforward':
+            r1 = str(self._launch_params.get('uniform_rate_tool1_mm_per_s', '10.0'))
+            r2 = str(self._launch_params.get('uniform_rate_tool2_mm_per_s', '3.945'))
+            try:
+                r2_eff = f'{float(r2) * scale_val:.3f}'
+            except ValueError:
+                r2_eff = '?'
+            lines.append(
+                f"恒速前馈速率: 纤维 tool1={r1} mm/s "
+                f"({self._baseline_param_source_tag('uniform_rate_tool1_mm_per_s')}), "
+                f"树脂 tool2={r2} mm/s "
+                f"({self._baseline_param_source_tag('uniform_rate_tool2_mm_per_s')}, "
+                f"乘倍率后实际={r2_eff} mm/s)"
+            )
+        elif policy == 'speed_adaptive':
+            rho1 = str(self._launch_params.get('speed_adaptive_rho_tool1', '1.0'))
+            rho2 = str(self._launch_params.get('speed_adaptive_rho_tool2', '0.395'))
+            mv1 = str(self._launch_params.get('speed_adaptive_max_v_mm_s', '17.0'))
+            mv2 = str(self._launch_params.get('speed_adaptive_max_v_tool2_mm_s', '0.0'))
+            mv2_disp = f'{mv2} mm/s' if mv2 not in ('', '0', '0.0') else f'沿用 {mv1} mm/s'
+            lines.append(
+                f"速度自适应参数: rho1={rho1} "
+                f"({self._baseline_param_source_tag('speed_adaptive_rho_tool1')}), "
+                f"rho2={rho2} "
+                f"({self._baseline_param_source_tag('speed_adaptive_rho_tool2')}), "
+                f"max_v_tool1={mv1} mm/s, max_v_tool2={mv2_disp} "
+                f"({self._baseline_param_source_tag('speed_adaptive_max_v_tool2_mm_s')})"
+            )
+
         related_values = []
         for name in _NPZ_RELATED_LAUNCH_PARAMS:
             if name == "npz_path":
@@ -6575,8 +6702,16 @@ class MyProjectUiPlugin(Plugin):
         if policy == "uniform_feedforward":
             self._launch_params.setdefault("uniform_rate_tool1_mm_per_s", "10.0")
             self._launch_params.setdefault("uniform_rate_tool2_mm_per_s", "3.945")
-            self._widget._launch_status.setText(
-                "已选择基线策略 (uniform_feedforward)，下次启动生效。")
+            est = self._sync_baseline_params_from_npz()
+            if est is not None:
+                r1 = self._launch_params.get("uniform_rate_tool1_mm_per_s", "10.0")
+                r2 = self._launch_params.get("uniform_rate_tool2_mm_per_s", "3.945")
+                self._widget._launch_status.setText(
+                    f"已选择 uniform_feedforward（已按 NPZ 预填: 纤维={r1}, 树脂={r2} mm/s），下次启动生效。"
+                )
+            else:
+                self._widget._launch_status.setText(
+                    "已选择基线策略 (uniform_feedforward)，下次启动生效。")
         elif policy == "speed_adaptive":
             self._launch_params.setdefault("speed_adaptive_rho_tool1", "1.0")
             self._launch_params.setdefault("speed_adaptive_rho_tool2", "0.395")
@@ -6584,11 +6719,20 @@ class MyProjectUiPlugin(Plugin):
             self._launch_params.setdefault("speed_adaptive_ema_alpha", "0.25")
             self._launch_params.setdefault("speed_adaptive_deadband_mm_s", "0.8")
             self._launch_params.setdefault("speed_adaptive_max_v_mm_s", "17.0")
+            self._launch_params.setdefault("speed_adaptive_max_v_tool2_mm_s", "0.0")
             self._launch_params.setdefault("speed_adaptive_dt_max_s", "0.05")
             self._launch_params.setdefault(
                 "speed_adaptive_stationary_e_mode", "passthrough")
-            self._widget._launch_status.setText(
-                "已选择基线策略 (speed_adaptive)，下次启动生效。")
+            est = self._sync_baseline_params_from_npz()
+            if est is not None:
+                rho2 = self._launch_params.get("speed_adaptive_rho_tool2", "0.395")
+                mv2 = self._launch_params.get("speed_adaptive_max_v_tool2_mm_s", "0.0")
+                self._widget._launch_status.setText(
+                    f"已选择 speed_adaptive（已按 NPZ 预填: rho2={rho2}, 树脂限速={mv2} mm/s），下次启动生效。"
+                )
+            else:
+                self._widget._launch_status.setText(
+                    "已选择基线策略 (speed_adaptive)，下次启动生效。")
         else:
             self._widget._launch_status.setText(
                 "已选择默认策略 (seq_bound)，下次启动生效。")
@@ -6700,6 +6844,7 @@ class MyProjectUiPlugin(Plugin):
             )
             return
 
+        self._sync_baseline_params_from_npz(npz_launch_path)
         title = "确认启动" if ok else "测试模式 NPZ 校验警告"
         default_button = QtWidgets.QMessageBox.Yes if ok else QtWidgets.QMessageBox.No
         reply = _ask_yes_no(
@@ -6760,6 +6905,7 @@ class MyProjectUiPlugin(Plugin):
             self._widget._btn_launch_settings.setEnabled(False)
             self._widget._dispatch_policy_combo.setEnabled(False)
             self._widget._runtime_log_check.setEnabled(False)
+            self._sync_extrude_scale_display()
             self._update_active_dispatch_policy_label(active_policy, running=True)
             self._widget._launch_status.setText(
                 f"运行中（策略: {active_policy}，{log_state_text}，等待 KUKA 首包...）")
