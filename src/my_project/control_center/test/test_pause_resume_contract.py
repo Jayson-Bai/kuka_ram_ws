@@ -103,7 +103,8 @@ def test_pause_resume_motion_and_extrusion_have_no_frame_jumps():
     fiber = _between(rsi, "TrajectoryPoint advance_fiber_pause_cut", "void begin_extrude_realign")
     assert "std::min(tp.z + lift_step, target_z)" in fiber
     assert "std::min(tp.e + lift_step, target_e)" in fiber
-    assert "std::max(tp.e - lift_step, -cut_lift_mm_)" in fiber
+    assert "cut_lift_mm_ * cut_retract_ratio_" in fiber
+    assert "std::max(tp.e - lift_step, retract_target_e)" in fiber
 
     returning = _between(rsi, "current_state == State::PAUSE_RETURN", "current_state == State::PAUSE_RESIN_PRIME")
     assert "default_feed_mm_s_" in returning

@@ -156,6 +156,7 @@ LAUNCH_PARAMS = [
     ("resin_prime_speed_mm_s", "15.0", "树脂路径预挤出速度（mm/s）", "暂停恢复"),
     ("prime_settle_s", "0.5", "树脂预挤出稳定时间（s）", "暂停恢复"),
     ("cut_lift_mm", "20.0", "纤维剪切抬升距离（mm）", "暂停恢复"),
+    ("cut_retract_ratio", "0.5", "纤维剪切回抽比例（倍）", "暂停恢复"),
     ("cut_retract_delay_s", "0.5", "剪切完成到回抽延时（s）", "暂停恢复"),
     ("cut_travel_delay_s", "1.0", "回抽完成到继续延时（s）", "暂停恢复"),
     ("default_feed_mm_s", "10.0", "剪切送料速度（mm/s）", "暂停恢复"),
@@ -402,6 +403,7 @@ _CUT_CONFIG_PATH = os.path.join(_OFFSET_CONFIG_DIR, "cut_params.json")
 _CUT_DEFAULTS = {
     "tool_change_safe_lift_mm": _TEST_TOOL_CHANGE_SAFE_LIFT_DEFAULT_MM,
     "cut_lift_mm": 20.0,
+    "cut_retract_ratio": 0.5,
     "cut_retract_delay_s": 0.5,
     "cut_travel_delay_s": 1.0,
 }
@@ -496,6 +498,7 @@ def _load_cut_config():
 def _save_cut_config(
     cut_lift_mm,
     tool_change_safe_lift_mm=None,
+    cut_retract_ratio=None,
     cut_retract_delay_s=None,
     cut_travel_delay_s=None,
 ):
@@ -509,6 +512,7 @@ def _save_cut_config(
         "cut_lift_mm": float(cut_lift_mm),
     }
     for key, value in (
+        ("cut_retract_ratio", cut_retract_ratio),
         ("cut_retract_delay_s", cut_retract_delay_s),
         ("cut_travel_delay_s", cut_travel_delay_s),
     ):
@@ -2322,6 +2326,7 @@ class _UiStatusWidget(QtWidgets.QWidget):
         local_defaults = {
             "tool_change_safe_lift_mm": cut_cfg["tool_change_safe_lift_mm"],
             "cut_lift_mm": cut_cfg["cut_lift_mm"],
+            "cut_retract_ratio": cut_cfg["cut_retract_ratio"],
             "cut_retract_delay_s": cut_cfg["cut_retract_delay_s"],
             "cut_travel_delay_s": cut_cfg["cut_travel_delay_s"],
             **_load_core_resin_extrusion_config(),
@@ -2329,6 +2334,7 @@ class _UiStatusWidget(QtWidgets.QWidget):
         local_fields = (
             ("tool_change_safe_lift_mm", "换头安全抬升", "mm", "换头前的局部安全抬升距离。"),
             ("cut_lift_mm", "CUT 抬升", "mm", "CUT 阶段的局部抬升距离。"),
+            ("cut_retract_ratio", "CUT 回抽比例", "倍", "CUT 抬升后的回抽长度占抬升距离的比例（默认 0.5）。"),
             ("cut_retract_delay_s", "剪切完成到回抽延时", "s", "固件回报两次剪切和抬升送料完成后，回抽开始前的保持时间。"),
             ("cut_travel_delay_s", "回抽完成到横移延时", "s", "固件回报回抽到达目标后，移动到下一路径起点前的保持时间。"),
         )
@@ -2468,6 +2474,7 @@ class _UiStatusWidget(QtWidgets.QWidget):
             ("plot_layer_xy", "true", "每层生成 XY 路径图"),
             ("plot_stride", "5", "绘图采样步长"),
             ("cut_lift_mm", f"{cut_cfg['cut_lift_mm']}", "剪切抬升距离（mm）"),
+            ("cut_retract_ratio", f"{cut_cfg['cut_retract_ratio']}", "剪切回抽比例（倍）"),
             ("cut_retract_delay_s", f"{cut_cfg['cut_retract_delay_s']}", "剪切完成到回抽延时（s）"),
             ("cut_travel_delay_s", f"{cut_cfg['cut_travel_delay_s']}", "回抽完成到横移延时（s）"),
         ]
@@ -2510,12 +2517,9 @@ class _UiStatusWidget(QtWidgets.QWidget):
             "first_layer_fiber_feed_mm_s": 10.0,
             "fiber_start_accel_s": 2.0,
             "fiber_temperature_c": 250.0,
-            "fiber_prime_length_mm": 12.0,
-            "fiber_prime_speed_mm_s": 5.0,
-            "fiber_retract_length_mm": 10.0,
-            "fiber_retract_speed_mm_s": 5.0,
             "fiber_fan_enabled": True,
             "external_cut_lift_mm": cut_cfg["cut_lift_mm"],
+            "external_cut_retract_ratio": cut_cfg["cut_retract_ratio"],
             "travel_feed_mm_s": 10.0,
             "first_layer_travel_feed_mm_s": 10.0,
             "prime_settle_s": 0.5,
@@ -2561,10 +2565,6 @@ class _UiStatusWidget(QtWidgets.QWidget):
                 "first_layer_fiber_feed_mm_s": saved_params.fiber.first_layer_feed_mm_s,
                 "fiber_start_accel_s": saved_params.fiber.start_accel_s,
                 "fiber_temperature_c": saved_params.fiber.temperature_c,
-                "fiber_prime_length_mm": saved_params.fiber.prime_length_mm,
-                "fiber_prime_speed_mm_s": saved_params.fiber.prime_speed_mm_s,
-                "fiber_retract_length_mm": saved_params.fiber.retract_length_mm,
-                "fiber_retract_speed_mm_s": saved_params.fiber.retract_speed_mm_s,
                 "fiber_fan_enabled": saved_params.fiber.fan_enabled,
                 "travel_feed_mm_s": saved_params.travel_feed_mm_s,
                 "first_layer_travel_feed_mm_s": saved_params.first_layer_travel_feed_mm_s,
@@ -2754,22 +2754,6 @@ class _UiStatusWidget(QtWidgets.QWidget):
                     ),
                 ),
                 (
-                    "fiber_prime_length_mm",
-                    "预挤出长度 mm",
-                    _external_spin(external_defaults["fiber_prime_length_mm"]),
-                    "fiber_prime_speed_mm_s",
-                    "预挤出速度 mm/s",
-                    _external_spin(external_defaults["fiber_prime_speed_mm_s"]),
-                ),
-                (
-                    "fiber_retract_length_mm",
-                    "回抽长度 mm",
-                    _external_spin(external_defaults["fiber_retract_length_mm"]),
-                    "fiber_retract_speed_mm_s",
-                    "回抽速度 mm/s",
-                    _external_spin(external_defaults["fiber_retract_speed_mm_s"]),
-                ),
-                (
                     "fiber_fan_enabled",
                     "风扇",
                     fiber_fan,
@@ -2917,9 +2901,12 @@ class _UiStatusWidget(QtWidgets.QWidget):
                         external_defaults["external_cut_lift_mm"],
                         maximum=1000.0,
                     ),
-                    None,
-                    "",
-                    QtWidgets.QLabel(""),
+                    "external_cut_retract_ratio",
+                    "剪切回抽比例",
+                    _external_spin(
+                        external_defaults["external_cut_retract_ratio"],
+                        maximum=10.0,
+                    ),
                 ),
             ],
         )
@@ -5415,6 +5402,7 @@ class _UiStatusWidget(QtWidgets.QWidget):
             _save_cut_config(
                 values["cut_lift_mm"],
                 tool_change_safe_lift_mm=values["tool_change_safe_lift_mm"],
+                cut_retract_ratio=values["cut_retract_ratio"],
                 cut_retract_delay_s=values["cut_retract_delay_s"],
                 cut_travel_delay_s=values["cut_travel_delay_s"],
             )
@@ -5513,10 +5501,6 @@ class _UiStatusWidget(QtWidgets.QWidget):
                 start_accel_s=values["fiber_start_accel_s"].value(),
                 temperature_c=values["fiber_temperature_c"].value(),
                 fan_enabled=values["fiber_fan_enabled"].isChecked(),
-                prime_length_mm=values["fiber_prime_length_mm"].value(),
-                prime_speed_mm_s=values["fiber_prime_speed_mm_s"].value(),
-                retract_length_mm=values["fiber_retract_length_mm"].value(),
-                retract_speed_mm_s=values["fiber_retract_speed_mm_s"].value(),
             ),
             travel_feed_mm_s=values["travel_feed_mm_s"].value(),
             first_layer_travel_feed_mm_s=values["first_layer_travel_feed_mm_s"].value(),
@@ -5559,6 +5543,9 @@ class _UiStatusWidget(QtWidgets.QWidget):
             path = save_print_params(process_params)
             _save_cut_config(
                 self._external_npz_inputs["external_cut_lift_mm"].value(),
+                cut_retract_ratio=self._external_npz_inputs[
+                    "external_cut_retract_ratio"
+                ].value(),
             )
             self._export_status.setText(f"已保存外部 NPZ 参数: {path}")
             self._export_status.setStyleSheet("color: #1b6e3c;")
@@ -5602,6 +5589,9 @@ class _UiStatusWidget(QtWidgets.QWidget):
                 "plot_layer_xy": self._planner_inputs["plot_layer_xy"].isChecked(),
                 "plot_stride": int(self._planner_inputs["plot_stride"].text()),
                 "cut_lift_mm": float(self._planner_inputs["cut_lift_mm"].text()),
+                "cut_retract_ratio": float(
+                    self._planner_inputs["cut_retract_ratio"].text()
+                ),
             }
             if params["split_by_layer_type"] and not is_core_injection_source:
                 raise ValueError(
@@ -5609,6 +5599,7 @@ class _UiStatusWidget(QtWidgets.QWidget):
                     "请关闭该选项并导出单一全局 4 ms 序列"
                 )
             external_cut_lift_mm = params["cut_lift_mm"]
+            external_cut_retract_ratio = params["cut_retract_ratio"]
             if source_ext == ".npz" and not is_core_injection_source:
                 from external_npz_preprocessor.param_config import save_print_params
 
@@ -5616,6 +5607,9 @@ class _UiStatusWidget(QtWidgets.QWidget):
                 save_print_params(external_process_params)
                 external_cut_lift_mm = (
                     self._external_npz_inputs["external_cut_lift_mm"].value()
+                )
+                external_cut_retract_ratio = (
+                    self._external_npz_inputs["external_cut_retract_ratio"].value()
                 )
             else:
                 external_process_params = None
@@ -5627,6 +5621,13 @@ class _UiStatusWidget(QtWidgets.QWidget):
                 if source_ext == ".npz"
                 else params["cut_lift_mm"]
             )
+            used_cut_retract_ratio = (
+                local_injection_values["cut_retract_ratio"]
+                if is_core_injection_source
+                else external_cut_retract_ratio
+                if source_ext == ".npz"
+                else params["cut_retract_ratio"]
+            )
             used_safe_lift_mm = (
                 local_injection_values["tool_change_safe_lift_mm"]
                 if is_core_injection_source
@@ -5635,6 +5636,7 @@ class _UiStatusWidget(QtWidgets.QWidget):
             _save_cut_config(
                 used_cut_lift_mm,
                 tool_change_safe_lift_mm=used_safe_lift_mm,
+                cut_retract_ratio=used_cut_retract_ratio,
                 cut_retract_delay_s=local_injection_values["cut_retract_delay_s"],
                 cut_travel_delay_s=local_injection_values["cut_travel_delay_s"],
             )
@@ -5680,6 +5682,7 @@ class _UiStatusWidget(QtWidgets.QWidget):
                             "tool_change_safe_lift_mm"
                         ],
                         cut_lift_mm=local_injection_values["cut_lift_mm"],
+                        cut_retract_ratio=local_injection_values["cut_retract_ratio"],
                         cut_retract_delay_s=local_injection_values["cut_retract_delay_s"],
                         cut_travel_delay_s=local_injection_values["cut_travel_delay_s"],
                         resin_layer_end_retract_mm=local_injection_values.get("resin_layer_end_retract_mm"),
@@ -5697,6 +5700,7 @@ class _UiStatusWidget(QtWidgets.QWidget):
                         process_params,
                         progress_callback=progress_cb,
                         cut_lift_mm=external_cut_lift_mm,
+                        cut_retract_ratio=external_cut_retract_ratio,
                     )
                 elif source_ext in (".gcode", ".gc", ".g"):
                     self.export_progress.emit("读取 GCode...")
@@ -5729,6 +5733,7 @@ class _UiStatusWidget(QtWidgets.QWidget):
                         enable_extrude_wait=True,
                         resin_z_print_compensation_mm=0.0,
                         cut_lift_mm=params["cut_lift_mm"],
+                        cut_retract_ratio=params["cut_retract_ratio"],
                     )
                 else:
                     raise ValueError(f"不支持的源文件格式: {source_ext or '(无扩展名)'}")
@@ -5748,6 +5753,7 @@ class _UiStatusWidget(QtWidgets.QWidget):
                             "tool_change_safe_lift_mm"
                         ],
                         cut_lift_mm=local_injection_values["cut_lift_mm"],
+                        cut_retract_ratio=local_injection_values["cut_retract_ratio"],
                         cut_retract_delay_s=local_injection_values["cut_retract_delay_s"],
                         cut_travel_delay_s=local_injection_values["cut_travel_delay_s"],
                         resin_layer_end_retract_mm=local_injection_values.get("resin_layer_end_retract_mm"),
@@ -5990,6 +5996,7 @@ class _UiStatusWidget(QtWidgets.QWidget):
                     ],
                     tool_change_safe_lift_mm=local_values["tool_change_safe_lift_mm"],
                     cut_lift_mm=local_values["cut_lift_mm"],
+                    cut_retract_ratio=local_values["cut_retract_ratio"],
                     cut_retract_delay_s=local_values["cut_retract_delay_s"],
                     cut_travel_delay_s=local_values["cut_travel_delay_s"],
                     resin_layer_end_retract_mm=local_values.get("resin_layer_end_retract_mm"),
@@ -6753,6 +6760,7 @@ class MyProjectUiPlugin(Plugin):
             local_values = widget._local_injection_values()
             values.update({
                 "cut_lift_mm": local_values["cut_lift_mm"],
+                "cut_retract_ratio": local_values["cut_retract_ratio"],
                 "cut_retract_delay_s": local_values["cut_retract_delay_s"],
                 "cut_travel_delay_s": local_values["cut_travel_delay_s"],
             })

@@ -159,7 +159,8 @@ def test_formal_print_export_settings_include_external_npz_process_params():
     assert "self._external_npz_inputs = {}" in export_section
     assert '"resin_layer_height_mm"' in export_section
     assert '"层高 mm"' in export_section
-    assert '"fiber_prime_length_mm"' in export_section
+    assert '"fiber_prime_length_mm"' not in export_section
+    assert '"fiber_retract_length_mm"' not in export_section
     assert '"预挤出长度 mm"' in export_section
     assert '"fiber_start_accel_s"' in export_section
     assert '"起步加速时间 s"' in export_section
@@ -202,6 +203,10 @@ def test_formal_print_export_settings_include_external_npz_process_params():
     assert '"角点细分段数"' in export_section
     assert '"external_cut_lift_mm"' in export_section
     assert '"剪切抬升距离 mm"' in export_section
+    assert '"external_cut_retract_ratio"' in export_section
+    assert '"剪切回抽比例"' in export_section
+    assert '"cut_retract_ratio": cut_cfg["cut_retract_ratio"]' in export_section
+    assert '"CUT 回抽比例"' in export_section
     assert '"cut_retract_delay_s": cut_cfg["cut_retract_delay_s"]' in export_section
     assert '"cut_travel_delay_s": cut_cfg["cut_travel_delay_s"]' in export_section
     assert '"剪切完成到回抽延时"' in export_section

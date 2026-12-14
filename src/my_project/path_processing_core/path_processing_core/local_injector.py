@@ -75,6 +75,7 @@ class LocalInjectionParams:
     resin_z_print_compensation_mm: float | None = None
     tool_change_safe_lift_mm: float | None = None
     cut_lift_mm: float | None = None
+    cut_retract_ratio: float | None = None
     cut_retract_delay_s: float | None = None
     cut_travel_delay_s: float | None = None
     resin_layer_end_retract_mm: float | None = None
@@ -91,7 +92,8 @@ class LocalInjectionParams:
             out["tool_offset"] = list(values)
         for name in (
             "resin_z_print_compensation_mm", "tool_change_safe_lift_mm",
-            "cut_lift_mm", "cut_retract_delay_s", "cut_travel_delay_s",
+            "cut_lift_mm", "cut_retract_ratio",
+            "cut_retract_delay_s", "cut_travel_delay_s",
             "resin_layer_end_retract_mm", "resin_layer_start_prime_mm",
         ):
             value = getattr(self, name)
@@ -100,7 +102,7 @@ class LocalInjectionParams:
                 if not math.isfinite(value):
                     raise ValueError(f"{name} must be finite")
                 if name in (
-                    "tool_change_safe_lift_mm", "cut_lift_mm",
+                    "tool_change_safe_lift_mm", "cut_lift_mm", "cut_retract_ratio",
                     "cut_retract_delay_s", "cut_travel_delay_s", *BOUNDARY_PARAMS,
                 ) and value < 0:
                     raise ValueError(f"{name} must be >= 0")
@@ -777,11 +779,13 @@ def _rebuild_tool(arrays, manifest, roles, move_types, block, new_offset, safe_l
         raise ValueError(f"tool block {bid} is incomplete")
     event_index = int(events[0])
     pre = np.flatnonzero(mask & (arrays["core_injection_role"] == pre_code))
+    remove_start = int(pre[0]) if len(pre) else event_index
     start_index = int(indices[0]) - 1
+    while start_index >= 0 and int(arrays["event_flag"][start_index]) != 0:
+        start_index -= 1
     if start_index < 0:
         raise ValueError(f"tool block {bid} has no preceding pose")
-    remove_start = int(pre[0]) if len(pre) else event_index
-    if legacy_tail_reset_code is not None:
+    if legacy_tail_reset_code is not None and start_index == remove_start - 1:
         legacy_start = _legacy_resin_tail_start(
             arrays, start_index, move_types, legacy_tail_reset_code,
         )
@@ -920,7 +924,7 @@ def _rebuild_tool(arrays, manifest, roles, move_types, block, new_offset, safe_l
 
 def _rebuild_cut(
     arrays, static, manifest, roles, move_types, block,
-    new_lift, new_retract_delay, new_travel_delay, dt, feed,
+    new_lift, new_retract_ratio, new_retract_delay, new_travel_delay, dt, feed,
 ):
     """Rebuild the CUT handshake with the canonical Core row contract."""
     bid = int(block["id"])
@@ -1130,21 +1134,24 @@ def _rebuild_cut(
         block_id=bid, role_code=action_code, print_code=print_code, dt=dt,
         timing_category=_TIMING_CUT,
     ))
-    retract_duration_s = float(new_lift) / max(feed, 1e-9)
-    rows.extend(_wait_rows(
-        arrays, template, high, 0.0, -float(new_lift), retract_duration_s,
-        block_id=bid, role_code=action_code, print_code=print_code, dt=dt,
-        timing_category=_TIMING_CUT,
-    ))
-    # Confirm the retract reached -L before the travel delay.
-    rows.append(_sync_row(-float(new_lift)))
-    if new_travel_delay > 1e-9:
+    retract_mm = max(0.0, float(new_lift) * float(new_retract_ratio))
+    retract_target_e = 0.0 if retract_mm <= 1e-9 else -retract_mm
+    if retract_mm > 1e-9:
+        retract_duration_s = retract_mm / max(feed, 1e-9)
         rows.extend(_wait_rows(
-            arrays, template, high, -float(new_lift), 0.0, float(new_travel_delay),
+            arrays, template, high, 0.0, -retract_mm, retract_duration_s,
             block_id=bid, role_code=action_code, print_code=print_code, dt=dt,
             timing_category=_TIMING_CUT,
         ))
-    rows.append(_reset_row(resets[1], -float(new_lift)))
+    # Confirm the retract reached -(ratio*L) before the travel delay.
+    rows.append(_sync_row(retract_target_e))
+    if new_travel_delay > 1e-9:
+        rows.extend(_wait_rows(
+            arrays, template, high, retract_target_e, 0.0, float(new_travel_delay),
+            block_id=bid, role_code=action_code, print_code=print_code, dt=dt,
+            timing_category=_TIMING_CUT,
+        ))
+    rows.append(_reset_row(resets[1], retract_target_e))
     rows.extend(_wait_rows(
         arrays, template, high, 0.0, 0.0, dt,
         block_id=bid, role_code=action_code, print_code=print_code, dt=dt,
@@ -1177,17 +1184,17 @@ def _rebuild_cut(
                 connector_inserted = True
             continue
         row = _row(arrays, index)
-        # The extended block_id == -1 dwell tail includes interleaved event
-        # anchors (extrude_reset).  They bypass the global fiber/resin
-        # compensation, so without an explicit re-pose they keep the base
-        # print-plane Z and reopen the discontinuity the dwell extension was
-        # meant to close.  Re-pose their XYZ to ``high`` while leaving the
-        # event semantics (flag/type/payload) untouched.
-        is_extended_dwell = int(row["core_injection_block_id"]) == -1
-        if int(row["core_injection_role"]) != anchor_code and (
-            int(row["event_flag"]) == 0 or is_extended_dwell
-        ):
-            _set_pose(row, high)
+        # Re-pose retained tail rows (including interleaved events such as
+        # external_npz_path_reset) to the rebuilt high pose (or connector end
+        # when after a connector) so downstream blocks never observe stale
+        # uncompensated event coordinates before _repair runs.
+        if int(row["core_injection_role"]) != anchor_code:
+            target_pose = (
+                _pose_from_arrays(arrays, connector[-1])
+                if connector_inserted and connector
+                else high
+            )
+            _set_pose(row, target_pose)
         rows.append(row)
 
     _replace(arrays, int(indices[0]), region_end + 1, rows)
@@ -1677,6 +1684,7 @@ def _event_counts(
 def _estimate_injected_rows(
     arrays, manifest, *, tool_changed, resin_changed, delta_resin,
     safe, lift, retract_delay, travel_delay, new_offset, feed, dt, roles,
+    retract_ratio=None,
 ):
     estimated = int(len(arrays["seq"]))
     blocks = manifest.get("blocks", [])
@@ -1693,13 +1701,18 @@ def _estimate_injected_rows(
         tool_rows = int(math.ceil(max(travel_mm / max(feed * dt, 1e-9), 1.0) * 4.0))
         estimated += tool_blocks * tool_rows
     base_parameters = manifest.get("base_parameters", {})
+    base_retract_ratio = float(base_parameters.get("cut_retract_ratio", 1.0))
+    effective_retract_ratio = (
+        base_retract_ratio if retract_ratio is None else float(retract_ratio)
+    )
     if (
         lift != float(base_parameters.get("cut_lift_mm", 20.0))
+        or effective_retract_ratio != base_retract_ratio
         or retract_delay != float(base_parameters.get("cut_retract_delay_s", 0.5))
         or travel_delay != float(base_parameters.get("cut_travel_delay_s", 1.0))
     ):
         phase_s = (
-            2.0 * max(float(lift), 0.0) / max(feed, 1e-9)
+            (1.0 + max(effective_retract_ratio, 0.0)) * max(float(lift), 0.0) / max(feed, 1e-9)
             + max(float(retract_delay), 0.0)
             + max(float(travel_delay), 0.0)
         )
@@ -1739,6 +1752,7 @@ def inject_npz(input_path: str | Path, output_path: str | Path | None = None, *,
                resin_z_print_compensation_mm: float | None = None,
                tool_change_safe_lift_mm: float | None = None,
                cut_lift_mm: float | None = None,
+               cut_retract_ratio: float | None = None,
                cut_retract_delay_s: float | None = None,
                cut_travel_delay_s: float | None = None,
                resin_layer_end_retract_mm: float | None = None,
@@ -1761,6 +1775,7 @@ def inject_npz(input_path: str | Path, output_path: str | Path | None = None, *,
         resin_z_print_compensation_mm=resin_z_print_compensation_mm,
         tool_change_safe_lift_mm=tool_change_safe_lift_mm,
         cut_lift_mm=cut_lift_mm,
+        cut_retract_ratio=cut_retract_ratio,
         cut_retract_delay_s=cut_retract_delay_s,
         cut_travel_delay_s=cut_travel_delay_s,
         resin_layer_end_retract_mm=resin_layer_end_retract_mm,
@@ -1784,6 +1799,7 @@ def _inject_npz(input_path: str | Path, output_path: str | Path | None = None, *
                resin_z_print_compensation_mm: float | None = None,
                tool_change_safe_lift_mm: float | None = None,
                cut_lift_mm: float | None = None,
+               cut_retract_ratio: float | None = None,
                cut_retract_delay_s: float | None = None,
                cut_travel_delay_s: float | None = None,
                resin_layer_end_retract_mm: float | None = None,
@@ -1805,6 +1821,7 @@ def _inject_npz(input_path: str | Path, output_path: str | Path | None = None, *
         resin_z_print_compensation_mm=resin_z_print_compensation_mm,
         tool_change_safe_lift_mm=tool_change_safe_lift_mm,
         cut_lift_mm=cut_lift_mm,
+        cut_retract_ratio=cut_retract_ratio,
         cut_retract_delay_s=cut_retract_delay_s,
         cut_travel_delay_s=cut_travel_delay_s,
         resin_layer_end_retract_mm=resin_layer_end_retract_mm,
@@ -1843,8 +1860,10 @@ def _inject_npz(input_path: str | Path, output_path: str | Path | None = None, *
     # their ordering, timing, reset count, and E phases.
     base_safe = float(base.get("tool_change_safe_lift_mm", 20.0))
     base_lift = float(base.get("cut_lift_mm", 20.0))
+    base_retract_ratio = float(base.get("cut_retract_ratio", 1.0))
     base_retract_delay = float(base.get("cut_retract_delay_s", 0.5))
     base_travel_delay = float(base.get("cut_travel_delay_s", 1.0))
+    retract_ratio = float(overrides.get("cut_retract_ratio", base_retract_ratio))
     retract_delay = float(overrides.get("cut_retract_delay_s", base_retract_delay))
     travel_delay = float(overrides.get("cut_travel_delay_s", base_travel_delay))
     tool_offset_changed = not np.allclose(new_offset, current_offset, rtol=0.0, atol=1e-9)
@@ -1853,8 +1872,15 @@ def _inject_npz(input_path: str | Path, output_path: str | Path | None = None, *
         "tool_change_safe_lift_mm" in overrides
         and abs(safe - base_safe) > 1e-9
     )
+    cut_lift_changed = (
+        "cut_lift_mm" in overrides and abs(lift - base_lift) > 1e-9
+    )
     cut_changed = (
-        ("cut_lift_mm" in overrides and abs(lift - base_lift) > 1e-9)
+        cut_lift_changed
+        or (
+            "cut_retract_ratio" in overrides
+            and abs(retract_ratio - base_retract_ratio) > 1e-9
+        )
         or (
             "cut_retract_delay_s" in overrides
             and abs(retract_delay - base_retract_delay) > 1e-9
@@ -1867,9 +1893,9 @@ def _inject_npz(input_path: str | Path, output_path: str | Path | None = None, *
     cut_changed = cut_changed or base.get("cut_sync_version") != 1
     estimated_rows = _estimate_injected_rows(
         arrays, manifest,
-        tool_changed=tool_offset_changed or safe_changed or bool(wipe_migrations),
+        tool_changed=tool_offset_changed or safe_changed or cut_lift_changed or bool(wipe_migrations),
         resin_changed=resin_changed, delta_resin=new_resin - current_resin,
-        safe=safe, lift=lift,
+        safe=safe, lift=lift, retract_ratio=retract_ratio,
         retract_delay=retract_delay, travel_delay=travel_delay,
         new_offset=new_offset, feed=feed, dt=dt, roles=roles,
     )
@@ -1916,11 +1942,12 @@ def _inject_npz(input_path: str | Path, output_path: str | Path | None = None, *
         if block.get("kind") == "cut" and cut_changed:
             _rebuild_cut(
                 arrays, static, manifest, roles, move_types, block,
-                lift, retract_delay, travel_delay, dt, feed,
+                lift, retract_ratio, retract_delay, travel_delay, dt, feed,
             )
     for block in manifest.get("blocks", []):
         if block.get("kind") == "tool_change" and (
-            tool_offset_changed or safe_changed or int(block["id"]) in wipe_migrations
+            tool_offset_changed or safe_changed or cut_lift_changed
+            or int(block["id"]) in wipe_migrations
         ):
             event_vocab = _decode_vocab(static["event_type_vocab_keys"], static["event_type_vocab_vals"])
             _rebuild_tool(
@@ -1935,11 +1962,18 @@ def _inject_npz(input_path: str | Path, output_path: str | Path | None = None, *
     manifest["base_parameters"] = dict(base)
     manifest["base_parameters"].update(overrides)
     manifest["base_parameters"].update(
+        cut_retract_ratio=retract_ratio,
         cut_retract_delay_s=retract_delay,
         cut_travel_delay_s=travel_delay, cut_sync_version=1)
+    manifest["overrideable_parameters"] = list(dict.fromkeys(
+        manifest.get("overrideable_parameters", []) + ["cut_retract_ratio"]
+    ))
     for block in manifest.get("blocks", []):
         if block.get("kind") == "cut":
-            block["injectable_parameters"] = list(dict.fromkeys(block.get("injectable_parameters", []) + ["cut_retract_delay_s", "cut_travel_delay_s"]))
+            block["injectable_parameters"] = list(dict.fromkeys(
+                block.get("injectable_parameters", [])
+                + ["cut_retract_ratio", "cut_retract_delay_s", "cut_travel_delay_s"]
+            ))
     injected_at = datetime.now(timezone.utc).isoformat()
     calibration_id = _calibration_id(new_offset, new_resin)
     manifest.update({

@@ -409,9 +409,6 @@ def test_adds_prime_before_paths_and_retract_after_resin_paths():
         (-15.0, 1800.0, "RESIN_PRINT"),
         (18.0, 900.0, "RESIN_PRINT"),
         (-15.0, 1800.0, "RESIN_PRINT"),
-        (-10.0, 300.0, "FIBER_PRINT"),
-        (12.0, 300.0, "FIBER_PRINT"),
-        (-10.0, 300.0, "FIBER_PRINT"),
     ]
     assert [round(cmd.wait_sec, 6) for cmd in waits] == [
         0.5,
@@ -419,9 +416,6 @@ def test_adds_prime_before_paths_and_retract_after_resin_paths():
         0.5,
         1.2,
         0.5,
-        2.0,
-        2.4,
-        2.0,
     ]
 
 
@@ -751,53 +745,22 @@ def test_fiber_ui_actions_apply_only_at_layer_boundaries_with_absolute_resets():
         if isinstance(cmd, ExtrudeWait)
         and cmd.raw == "external_npz_fiber_layer_retract"
     ]
-    assert [(cmd.layer, cmd.delta_e) for cmd in primes] == [
-        (0, pytest.approx(6.0)),
-        (1, pytest.approx(6.0)),
-    ]
-    assert [(cmd.layer, cmd.delta_e) for cmd in initial_retracts] == [
-        (0, pytest.approx(-4.0)),
-    ]
-    assert [(cmd.layer, cmd.delta_e) for cmd in layer_retracts] == [
-        (0, pytest.approx(-4.0)),
-        (1, pytest.approx(-4.0)),
-    ]
-
-    first_fiber_index = commands.index(fiber_paths[0])
-    assert [cmd.raw for cmd in commands[first_fiber_index - 9:first_fiber_index]] == [
-        "external_npz_fiber_prepare_reset",
-        "external_npz_reset_anchor",
-        "external_npz_fiber_initial_retract",
-        "external_npz_fiber_prime_reset",
-        "external_npz_reset_anchor",
-        "external_npz_prime",
-        "external_npz_prime_settle",
-        "external_npz_fiber_print_reset",
-        "external_npz_reset_anchor",
-    ]
-
-    second_layer_first_index = commands.index(fiber_paths[2])
-    assert [
-        cmd.raw for cmd in commands[second_layer_first_index - 6:second_layer_first_index]
-    ] == [
-        "external_npz_fiber_prime_reset",
-        "external_npz_reset_anchor",
-        "external_npz_prime",
-        "external_npz_prime_settle",
-        "external_npz_fiber_print_reset",
-        "external_npz_reset_anchor",
-    ]
+    assert primes == []
+    assert initial_retracts == []
+    assert layer_retracts == []
+    assert not any(
+        isinstance(cmd, ExtrudeWait)
+        and cmd.subtype == "FIBER_PRINT"
+        and abs(cmd.delta_e) > 1e-9
+        for cmd in commands
+    )
 
     for layer_last_curve in (fiber_paths[1], fiber_paths[3]):
         curve_index = commands.index(layer_last_curve)
-        cut, retract_reset, retract_anchor, retract, path_reset, path_anchor = commands[
-            curve_index + 1:curve_index + 7
+        cut, path_reset, path_anchor = commands[
+            curve_index + 1:curve_index + 4
         ]
         assert isinstance(cut, MCommand) and cut.code == "CUT"
-        assert isinstance(retract_reset, ResetECommand)
-        assert retract_reset.raw == "external_npz_fiber_layer_retract_reset"
-        assert retract_anchor.raw == "external_npz_reset_anchor"
-        assert retract.raw == "external_npz_fiber_layer_retract"
         assert isinstance(path_reset, ResetECommand)
         assert path_reset.raw == "external_npz_path_reset"
         assert path_anchor.raw == "external_npz_reset_anchor"
@@ -814,8 +777,8 @@ def test_single_fiber_path_is_both_layer_first_and_layer_last():
         cmd.raw for cmd in commands
         if (cmd.raw or "").startswith("external_npz_fiber_")
     ]
-    assert relevant_raws.count("external_npz_fiber_initial_retract") == 1
-    assert relevant_raws.count("external_npz_fiber_layer_retract") == 1
+    assert relevant_raws == []
+    assert any(isinstance(cmd, MCommand) and cmd.code == "CUT" for cmd in commands)
 
 
 def test_initializes_both_heads_before_first_path_and_resets_after_tool_change():

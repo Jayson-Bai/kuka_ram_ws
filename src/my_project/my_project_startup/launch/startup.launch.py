@@ -59,6 +59,7 @@ def generate_launch_description():
     resin_prime_speed_mm_s = LaunchConfiguration("resin_prime_speed_mm_s")
     prime_settle_s = LaunchConfiguration("prime_settle_s")
     cut_lift_mm = LaunchConfiguration("cut_lift_mm")
+    cut_retract_ratio = LaunchConfiguration("cut_retract_ratio")
     cut_retract_delay_s = LaunchConfiguration("cut_retract_delay_s")
     cut_travel_delay_s = LaunchConfiguration("cut_travel_delay_s")
     default_feed_mm_s = LaunchConfiguration("default_feed_mm_s")
@@ -127,6 +128,7 @@ def generate_launch_description():
             "resin_prime_speed_mm_s": ParameterValue(resin_prime_speed_mm_s, value_type=float),
             "prime_settle_s": ParameterValue(prime_settle_s, value_type=float),
             "cut_lift_mm": ParameterValue(cut_lift_mm, value_type=float),
+            "cut_retract_ratio": ParameterValue(cut_retract_ratio, value_type=float),
             "cut_retract_delay_s": ParameterValue(cut_retract_delay_s, value_type=float),
             "cut_travel_delay_s": ParameterValue(cut_travel_delay_s, value_type=float),
             "default_feed_mm_s": ParameterValue(default_feed_mm_s, value_type=float),
@@ -620,6 +622,11 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "cut_lift_mm",
             default_value="20.0",
+            description="Pause/resume process parameter shared with the rqt task settings.",
+        ),
+        DeclareLaunchArgument(
+            "cut_retract_ratio",
+            default_value="0.5",
             description="Pause/resume process parameter shared with the rqt task settings.",
         ),
         DeclareLaunchArgument(

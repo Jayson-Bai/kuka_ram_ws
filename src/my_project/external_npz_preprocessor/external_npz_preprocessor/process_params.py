@@ -46,9 +46,9 @@ class FiberProcessParams:
     first_layer_feed_mm_s: float = field(default=10.0, kw_only=True)
     temperature_c: float = 250.0
     fan_enabled: bool = True
-    prime_length_mm: float = 12.0
+    prime_length_mm: float = 0.0
     prime_speed_mm_s: float = 5.0
-    retract_length_mm: float = 10.0
+    retract_length_mm: float = 0.0
     retract_speed_mm_s: float = 5.0
     start_accel_s: float = 2.0
 

@@ -330,10 +330,10 @@ def test_cut_emits_two_blocking_absolute_e_release_barriers(tmp_path):
         for index in sync_indices
     ]
     assert [int(fields[0]) for fields in sync_payloads] == [1, 1]
-    assert [float(fields[1]) for fields in sync_payloads] == [2.0, -2.0]
+    assert [float(fields[1]) for fields in sync_payloads] == [2.0, -1.0]
     assert [int(fields[2]) for fields in sync_payloads] == [40000, 40000]
     assert np.allclose(data["z"][sync_indices], 2.5)
-    assert np.allclose(data["e"][sync_indices], [2.0, -2.0])
+    assert np.allclose(data["e"][sync_indices], [2.0, -1.0])
 
 
 def test_fiber_cut_is_dispatched_with_lift_then_gated_before_retract(tmp_path):
@@ -421,10 +421,103 @@ def test_fiber_cut_is_dispatched_with_lift_then_gated_before_retract(tmp_path):
         & (e < 2.0 - 1e-9)
     )
     assert len(retract_rows) > 0
-    assert np.isclose(e[retract_rows[-1]], -2.0)
-    assert np.isclose(e[sync_positions[1]], -2.0)
+    assert np.isclose(e[retract_rows[-1]], -1.0)
+    assert np.isclose(e[sync_positions[1]], -1.0)
     assert np.allclose(z[cut_position:sync_positions[0] + 1][
         data["event_flag"][cut_position:sync_positions[0] + 1] == 0
     ], np.maximum(z[cut_position:sync_positions[0] + 1][
         data["event_flag"][cut_position:sync_positions[0] + 1] == 0
     ], z[previous_motion]))
+
+
+@pytest.mark.parametrize("ratio", [0.0, 0.25, 0.5, 1.0])
+def test_local_injection_rebuilds_configurable_cut_retract_ratio_and_passes_safety_check(
+    tmp_path, ratio
+):
+    commands = [
+        _move("TRAVEL", _p(0, 0, 0.5), _p(0, 0, 0.5), 0, 0, "TRAVEL"),
+        _move("PRINT", _p(0, 0, 0.5), _p(10, 0, 0.5), 1, 0, "RESIN_PRINT"),
+        ToolChangeCommand(type="TOOL_CHANGE", tool=0, line=2, layer=0, subtype="FIBER_PRINT", raw="T0"),
+        ResetECommand(type="RESET_E", val=0.0, line=3, layer=0, subtype="FIBER_PRINT", raw="G92 E0"),
+        _move("TRAVEL", _p(10, 0, 0.5), _p(10, 5, 0.6), 4, 0, "TRAVEL"),
+        _move("PRINT", _p(10, 5, 0.6), _p(25, 5, 0.6), 5, 0, "FIBER_PRINT"),
+        MCommand(
+            type="M_COMMAND",
+            code="CUT",
+            params={"P": 1.0},
+            line=6,
+            layer=0,
+            subtype="FIBER_PRINT",
+            raw="external_npz_cut",
+        ),
+        ResetECommand(type="RESET_E", val=0.0, line=7, layer=0, subtype="FIBER_PRINT", raw="external_npz_path_reset"),
+        ToolChangeCommand(type="TOOL_CHANGE", tool=1, line=8, layer=1, subtype="RESIN_PRINT", raw="T1"),
+        ResetECommand(type="RESET_E", val=0.0, line=9, layer=1, subtype="RESIN_PRINT", raw="G92 E0"),
+        _move("TRAVEL", _p(25, 5, 0.6), _p(0, 0, 1.0), 10, 1, "TRAVEL"),
+        _move("PRINT", _p(0, 0, 1.0), _p(10, 0, 1.0), 11, 1, "RESIN_PRINT"),
+    ]
+    base, direct, injected = (
+        tmp_path / name for name in ("base.npz", "direct.npz", "injected.npz")
+    )
+    export_npz(
+        commands,
+        str(base),
+        initial_tool_id=2,
+        tool_change_safe_lift_mm=10.0,
+        cut_lift_mm=4.0,
+        cut_retract_ratio=0.5,
+        cut_retract_delay_s=0.1,
+        cut_travel_delay_s=0.2,
+        enable_extrude_wait=True,
+        external_npz_cut_absolute_e=True,
+    )
+    export_npz(
+        commands,
+        str(direct),
+        initial_tool_id=2,
+        tool_offset=(2.0, -1.5, 0.4),
+        tool_change_safe_lift_mm=10.0,
+        cut_lift_mm=6.0,
+        cut_retract_ratio=ratio,
+        cut_retract_delay_s=0.1,
+        cut_travel_delay_s=0.2,
+        enable_extrude_wait=True,
+        external_npz_cut_absolute_e=True,
+    )
+    inject_npz(
+        base,
+        injected,
+        tool_offset=(2.0, -1.5, 0.4),
+        cut_lift_mm=6.0,
+        cut_retract_ratio=ratio,
+    )
+
+    report = validate_final_npz(injected)
+    assert report["ok"] is True
+    assert report["max_rsi_step_mm"] <= 0.10002
+
+    actual = _read(injected)
+    events = _vocab(actual, "event_type")
+    event_names = [
+        events[int(code)] if flag else ""
+        for code, flag in zip(actual["event_type"], actual["event_flag"])
+    ]
+    sync_indices = [idx for idx, name in enumerate(event_names) if name == "extrude_sync"]
+    assert len(sync_indices) == 2
+    sync_targets = [
+        float(bytes(actual["payload"][idx]).split(b"\x00", 1)[0].decode("ascii").split()[1])
+        for idx in sync_indices
+    ]
+    expected_retract = 0.0 if ratio == 0.0 else -6.0 * ratio
+    assert sync_targets == pytest.approx([6.0, expected_retract])
+    assert actual["e"][sync_indices] == pytest.approx([6.0, expected_retract])
+    manifest = json.loads(str(actual["core_injection_manifest"].item()))
+    assert manifest["base_parameters"]["cut_retract_ratio"] == pytest.approx(ratio)
+
+    # Changing only cut_lift_mm (with unchanged tool_offset/safe_lift) must also
+    # rebuild the following tool-change block so no Z jump occurs at the seam.
+    lift_only = tmp_path / "lift_only.npz"
+    inject_npz(base, lift_only, cut_lift_mm=8.0, cut_retract_ratio=ratio)
+    lift_report = validate_final_npz(lift_only)
+    assert lift_report["ok"] is True
+    assert lift_report["max_rsi_step_mm"] <= 0.10002

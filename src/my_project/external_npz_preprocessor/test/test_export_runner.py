@@ -560,14 +560,14 @@ def test_external_cut_uses_timed_resets_to_isolate_lift_and_retract(tmp_path):
         assert np.isclose(data["e"][high_anchor], 0.0)
         retract_and_delay = list(range(high_anchor + 1, final_cut_reset))
         assert np.allclose(data["z"][retract_and_delay], 12.5)
-        assert np.isclose(np.min(data["e"][retract_and_delay]), -12.5)
-        assert np.isclose(data["e"][retract_and_delay[-1]], -12.5)
-        assert sum(np.isclose(data["e"][idx], -12.5) for idx in retract_and_delay) >= 3
+        assert np.isclose(np.min(data["e"][retract_and_delay]), -6.25)
+        assert np.isclose(data["e"][retract_and_delay[-1]], -6.25)
+        assert sum(np.isclose(data["e"][idx], -6.25) for idx in retract_and_delay) >= 3
 
         # The final reset anchors E back to 0 for the next path; the two
         # anchored delays live between the sync barriers and their resets, so
         # no trailing high-hold rows remain after the last reset.
-        assert np.isclose(data["e"][final_cut_reset], -12.5)
+        assert np.isclose(data["e"][final_cut_reset], -6.25)
         assert np.isclose(data["e"][final_cut_reset + 1], 0.0)
 
 
@@ -671,9 +671,9 @@ def test_fiber_cut_and_ui_actions_use_independent_absolute_e_boundaries(tmp_path
     retract_idx = list(range(high_anchor_idx + 1, final_cut_reset_idx))
     assert retract_idx
     assert np.allclose(data["z"][retract_idx], cut_z + 20.0)
-    assert np.isclose(np.min(data["e"][retract_idx]), -20.0)
-    assert np.isclose(data["e"][retract_idx[-1]], -20.0)
-    assert np.isclose(data["e"][final_cut_reset_idx], -20.0)
+    assert np.isclose(np.min(data["e"][retract_idx]), -10.0)
+    assert np.isclose(data["e"][retract_idx[-1]], -10.0)
+    assert np.isclose(data["e"][final_cut_reset_idx], -10.0)
 
     final_cut_anchor_idx = final_cut_reset_idx + 1
     assert np.isclose(data["e"][final_cut_anchor_idx], 0.0)
@@ -734,34 +734,17 @@ def test_fiber_cut_and_ui_actions_use_independent_absolute_e_boundaries(tmp_path
     )
     assert second_retract_idx
     assert np.allclose(data["z"][second_retract_idx], second_cut_z + 20.0)
-    assert np.isclose(np.min(data["e"][second_retract_idx]), -20.0)
-    assert np.isclose(data["e"][second_final_cut_reset_idx], -20.0)
+    assert np.isclose(np.min(data["e"][second_retract_idx]), -10.0)
+    assert np.isclose(data["e"][second_final_cut_reset_idx], -10.0)
 
     second_final_cut_anchor_idx = second_final_cut_reset_idx + 1
     assert np.isclose(data["e"][second_final_cut_anchor_idx], 0.0)
-    layer_retract_reset_idx = next(
+    path_reset_idx = next(
         idx
         for idx in range(second_final_cut_anchor_idx + 1, len(event_types))
         if event_types[idx] == "extrude_reset"
     )
-    assert np.isclose(data["e"][layer_retract_reset_idx], 0.0)
-
-    layer_retract_anchor_idx = _next_src_line_group(
-        src_lines, layer_retract_reset_idx
-    )
-    assert len(layer_retract_anchor_idx) == 1
-    assert np.isclose(data["e"][layer_retract_anchor_idx[0]], 0.0)
-    ui_retract_idx = _next_src_line_group(
-        src_lines, layer_retract_anchor_idx[-1]
-    )
-    assert np.isclose(data["e"][ui_retract_idx[-1]], -4.0)
-
-    path_reset_idx = next(
-        idx
-        for idx in range(layer_retract_reset_idx + 1, len(event_types))
-        if event_types[idx] == "extrude_reset"
-    )
-    assert np.isclose(data["e"][path_reset_idx], -4.0)
+    assert np.isclose(data["e"][path_reset_idx], 0.0)
     path_anchor_idx = _next_src_line_group(src_lines, path_reset_idx)
     assert len(path_anchor_idx) == 1
     assert np.isclose(data["e"][path_anchor_idx[0]], 0.0)
@@ -817,14 +800,10 @@ def test_convert_writes_startup_events_and_tool_reset_order_to_npz(tmp_path):
             "tool_change_cf",
             "extrude_reset",
             "extrude_reset",
-            "extrude_reset",
-            "extrude_reset",
-            "extrude_reset",
             "cut",
             "extrude_sync",
             "extrude_reset",
             "extrude_sync",
-            "extrude_reset",
             "extrude_reset",
             "extrude_reset",
         ]

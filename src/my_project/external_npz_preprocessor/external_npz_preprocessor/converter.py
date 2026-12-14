@@ -53,10 +53,8 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
     initial_print_prepare_done = False
 
     primeline_inserted = False
-    first_fiber_in_job = True
 
     for layer in job.layers:
-        fiber_path_count = len(layer.fiber_paths)
         fiber_path_number = 0
         ordered_paths: list[MaterialPath] = []
         ordered_paths.extend(layer.resin_paths)
@@ -81,10 +79,6 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
                 params, first_layer=is_first_material_layer
             )
             is_fiber = material_path.material == "F"
-            is_first_fiber_in_layer = is_fiber and fiber_path_number == 0
-            is_last_fiber_in_layer = (
-                is_fiber and fiber_path_number == fiber_path_count - 1
-            )
             tool = _tool_for_material(material_path.material)
             subtype = _subtype_for_material(material_path.material)
             first_pose = _offset_source_position(
@@ -166,72 +160,13 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
             ]
             previous_pose = source_positions[-1]
 
-            if not initial_print_prepare_done:
-                for wait in _path_retract_waits(material_path.material, params, line, layer.index, subtype):
-                    commands.append(wait)
-                    current_e += wait.delta_e
-                    line += 1
-                initial_print_prepare_done = True
-
-            if is_first_fiber_in_layer:
-                if first_fiber_in_job:
-                    for boundary in _reset_boundary_commands(
-                        params,
-                        line,
-                        layer.index,
-                        subtype,
-                        first_pose,
-                        reset_raw="external_npz_fiber_prepare_reset",
-                    ):
-                        commands.append(boundary)
-                        line += 1
-                    current_e = 0.0
-                    for wait in _path_retract_waits(
-                        material_path.material,
-                        params,
-                        line,
-                        layer.index,
-                        subtype,
-                        raw="external_npz_fiber_initial_retract",
-                    ):
+            if not is_fiber:
+                if not initial_print_prepare_done:
+                    for wait in _path_retract_waits(material_path.material, params, line, layer.index, subtype):
                         commands.append(wait)
                         current_e += wait.delta_e
                         line += 1
-
-                for boundary in _reset_boundary_commands(
-                    params,
-                    line,
-                    layer.index,
-                    subtype,
-                    first_pose,
-                    reset_raw="external_npz_fiber_prime_reset",
-                ):
-                    commands.append(boundary)
-                    line += 1
-                current_e = 0.0
-                for wait in _path_prime_waits(
-                    material_path.material,
-                    params,
-                    line,
-                    layer.index,
-                    subtype,
-                ):
-                    commands.append(wait)
-                    current_e += wait.delta_e
-                    line += 1
-                for boundary in _reset_boundary_commands(
-                    params,
-                    line,
-                    layer.index,
-                    subtype,
-                    first_pose,
-                    reset_raw="external_npz_fiber_print_reset",
-                ):
-                    commands.append(boundary)
-                    line += 1
-                current_e = 0.0
-                first_fiber_in_job = False
-            elif not is_fiber:
+                    initial_print_prepare_done = True
                 for wait in _path_prime_waits(
                     material_path.material,
                     params,
@@ -277,29 +212,6 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
                     )
                 )
                 line += 1
-                if is_last_fiber_in_layer:
-                    for boundary in _reset_boundary_commands(
-                        params,
-                        line,
-                        layer.index,
-                        subtype,
-                        previous_pose,
-                        reset_raw="external_npz_fiber_layer_retract_reset",
-                    ):
-                        commands.append(boundary)
-                        line += 1
-                    current_e = 0.0
-                    for wait in _path_retract_waits(
-                        material_path.material,
-                        params,
-                        line,
-                        layer.index,
-                        subtype,
-                        raw="external_npz_fiber_layer_retract",
-                    ):
-                        commands.append(wait)
-                        current_e += wait.delta_e
-                        line += 1
 
             if material_path.material != "F":
                 for wait in _path_retract_waits(material_path.material, params, line, layer.index, subtype):

@@ -148,6 +148,7 @@ private:
   double resin_prime_speed_mm_s_{15.0};
   double prime_settle_s_{0.5};
   double cut_lift_mm_{20.0};
+  double cut_retract_ratio_{0.5};
   double cut_retract_delay_s_{0.5};
   double cut_travel_delay_s_{1.0};
   double default_feed_mm_s_{10.0};
@@ -221,6 +222,7 @@ public:
     resin_prime_speed_mm_s_ = declare_parameter<double>("resin_prime_speed_mm_s", 15.0);
     prime_settle_s_ = declare_parameter<double>("prime_settle_s", 0.5);
     cut_lift_mm_ = declare_parameter<double>("cut_lift_mm", 20.0);
+    cut_retract_ratio_ = std::max(0.0, declare_parameter<double>("cut_retract_ratio", 0.5));
     cut_retract_delay_s_ = declare_parameter<double>("cut_retract_delay_s", 0.5);
     cut_travel_delay_s_ = declare_parameter<double>("cut_travel_delay_s", 1.0);
     default_feed_mm_s_ = declare_parameter<double>("default_feed_mm_s", 10.0);
@@ -1097,21 +1099,24 @@ private:
       if (pause_cut_stage_remaining_ > 0) {
         --pause_cut_stage_remaining_;
       } else {
+        const double retract_mm = std::max(0.0, cut_lift_mm_ * cut_retract_ratio_);
         tp.e = 0.0;
         publish_pause_event("extrude_reset", "1");
         pause_cut_stage_ = 3;
-        pause_cut_stage_remaining_ = frames_for(cut_lift_mm_, feed);
+        pause_cut_stage_remaining_ = frames_for(retract_mm, feed);
       }
     } else if (pause_cut_stage_ == 3) {
+      const double retract_mm = std::max(0.0, cut_lift_mm_ * cut_retract_ratio_);
+      const double retract_target_e = retract_mm > 1e-9 ? -retract_mm : 0.0;
       if (pause_cut_stage_remaining_ > 0) {
-        tp.e = std::max(tp.e - lift_step, -cut_lift_mm_);
+        tp.e = std::max(tp.e - lift_step, retract_target_e);
         --pause_cut_stage_remaining_;
       } else {
         current_wait_ = PlannedEvent();
         current_wait_->event_type = "extrude_sync";
         current_wait_->trigger_seq = pause_event_seq_;
         publish_pause_event(
-          "extrude_sync", "1 " + std::to_string(-cut_lift_mm_) + " 30000");
+          "extrude_sync", "1 " + std::to_string(retract_target_e) + " 30000");
         pause_cut_stage_ = 4;
         pause_cut_stage_remaining_ = frames_for(cut_travel_delay_s_ * feed, feed);
       }
