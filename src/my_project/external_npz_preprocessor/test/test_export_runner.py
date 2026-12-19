@@ -859,3 +859,99 @@ def test_convert_skips_fiber_startup_events_when_source_has_no_fiber_paths(tmp_p
     assert "heat_resin" in non_empty_events
     assert "fan_cf" not in non_empty_events
     assert "heat_cf" not in non_empty_events
+
+
+
+def test_convert_external_npz_and_cli_propagate_fiber_corner_compensation(tmp_path):
+    import json
+    import math
+    import numpy as np
+    import pytest
+
+    import external_npz_preprocessor.cli as cli
+    from external_npz_preprocessor.export_runner import convert_external_npz
+    from external_npz_preprocessor.process_params import FiberProcessParams, ProcessParams
+
+    args = cli.build_parser().parse_args(
+        [
+            "--source",
+            "in.npz",
+            "--fiber-corner-outer-arc-compensation",
+            "--fiber-corner-effective-half-width-mm",
+            "0.6",
+            "--fiber-corner-straight-radius-mm",
+            "16.0",
+            "--fiber-corner-full-radius-mm",
+            "7.0",
+            "--fiber-corner-max-extrusion-scale",
+            "1.3",
+            "--fiber-corner-curvature-window-mm",
+            "1.2",
+            "--no-fiber-corner-cap-extrusion-rate",
+        ]
+    )
+    cli_params = cli.params_from_args(args)
+    assert cli_params.fiber.corner_outer_arc_compensation_enabled is True
+    assert cli_params.fiber.corner_effective_half_width_mm == pytest.approx(0.6)
+    assert cli_params.fiber.corner_cap_extrusion_rate is False
+
+    arc_pts = [[0.0, 0.0, 0.6], [35.0, 0.0, 0.6]]
+    for i in range(1, 91):
+        th = -0.5 * math.pi + math.pi * (i / 90)
+        arc_pts.append([35.0 + 5.0 * math.cos(th), 5.0 + 5.0 * math.sin(th), 0.6])
+    arc_pts.append([0.0, 10.0, 0.6])
+
+    source = tmp_path / "fiber_corner_source.npz"
+    np.savez(
+        source,
+        meta=np.array(json.dumps({"format": "external_layer_paths_v1"})),
+        layer_0000_R=np.array([[[0.0, 0.0, 0.5], [35.0, 0.0, 0.5]]], dtype=np.float32),
+        layer_0000_F=np.array([arc_pts], dtype=np.float32),
+    )
+    calibration_path = tmp_path / "head_offsets.json"
+    calibration_path.write_text(
+        json.dumps(
+            {
+                "resin": {"z_print_compensation_mm": 0.0},
+                "fiber": {
+                    "x_print_compensation_mm": 0.0,
+                    "y_print_compensation_mm": 0.0,
+                    "z_offset_mm": 0.0,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    base_out = tmp_path / "base.npz"
+    comp_out = tmp_path / "comp.npz"
+
+    convert_external_npz(
+        source,
+        base_out,
+        ProcessParams(fiber=FiberProcessParams(feed_mm_s=10.0, first_layer_feed_mm_s=10.0)),
+        calibration_path=calibration_path,
+    )
+    convert_external_npz(
+        source,
+        comp_out,
+        ProcessParams(
+            fiber=FiberProcessParams(
+                feed_mm_s=10.0,
+                first_layer_feed_mm_s=10.0,
+                corner_outer_arc_compensation_enabled=True,
+                corner_effective_half_width_mm=0.5,
+                corner_straight_radius_mm=15.0,
+                corner_full_radius_mm=8.0,
+                corner_max_extrusion_scale=1.25,
+                corner_curvature_window_mm=1.5,
+                corner_cap_extrusion_rate=True,
+            )
+        ),
+        calibration_path=calibration_path,
+    )
+    with np.load(base_out, allow_pickle=False) as b, np.load(comp_out, allow_pickle=False) as c:
+        f_b = (b["tool_id"] == 1) & np.isin(b["move_type"], [1, 3]) & (b["z"] < 5.0)
+        f_c = (c["tool_id"] == 1) & np.isin(c["move_type"], [1, 3]) & (c["z"] < 5.0)
+        assert float(c["e"][f_c].max()) > float(b["e"][f_b].max()) + 1.0
+        manifest = json.loads(str(c["core_injection_manifest"].item()))
+        assert manifest["base_parameters"]["fiber_corner_compensation"]["enabled"] is True

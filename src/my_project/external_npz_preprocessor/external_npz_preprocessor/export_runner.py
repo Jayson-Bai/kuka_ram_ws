@@ -96,6 +96,7 @@ def convert_external_npz(
         cut_retract_delay_s=cut_retract_delay_s,
         cut_travel_delay_s=cut_travel_delay_s,
         external_npz_cut_absolute_e=True,
+        fiber_corner_compensation=params.fiber.corner_compensation_config(),
     )
     try:
         injection = inject_npz(

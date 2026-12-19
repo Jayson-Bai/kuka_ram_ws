@@ -2518,6 +2518,13 @@ class _UiStatusWidget(QtWidgets.QWidget):
             "fiber_start_accel_s": 2.0,
             "fiber_temperature_c": 250.0,
             "fiber_fan_enabled": True,
+            "fiber_corner_outer_arc_compensation_enabled": False,
+            "fiber_corner_effective_half_width_mm": 0.5,
+            "fiber_corner_straight_radius_mm": 15.0,
+            "fiber_corner_full_radius_mm": 8.0,
+            "fiber_corner_max_extrusion_scale": 1.25,
+            "fiber_corner_curvature_window_mm": 1.5,
+            "fiber_corner_cap_extrusion_rate": True,
             "external_cut_lift_mm": cut_cfg["cut_lift_mm"],
             "external_cut_retract_ratio": cut_cfg["cut_retract_ratio"],
             "travel_feed_mm_s": 10.0,
@@ -2566,6 +2573,13 @@ class _UiStatusWidget(QtWidgets.QWidget):
                 "fiber_start_accel_s": saved_params.fiber.start_accel_s,
                 "fiber_temperature_c": saved_params.fiber.temperature_c,
                 "fiber_fan_enabled": saved_params.fiber.fan_enabled,
+                "fiber_corner_outer_arc_compensation_enabled": saved_params.fiber.corner_outer_arc_compensation_enabled,
+                "fiber_corner_effective_half_width_mm": saved_params.fiber.corner_effective_half_width_mm,
+                "fiber_corner_straight_radius_mm": saved_params.fiber.corner_straight_radius_mm,
+                "fiber_corner_full_radius_mm": saved_params.fiber.corner_full_radius_mm,
+                "fiber_corner_max_extrusion_scale": saved_params.fiber.corner_max_extrusion_scale,
+                "fiber_corner_curvature_window_mm": saved_params.fiber.corner_curvature_window_mm,
+                "fiber_corner_cap_extrusion_rate": saved_params.fiber.corner_cap_extrusion_rate,
                 "travel_feed_mm_s": saved_params.travel_feed_mm_s,
                 "first_layer_travel_feed_mm_s": saved_params.first_layer_travel_feed_mm_s,
                 "prime_settle_s": saved_params.prime_settle_s,
@@ -2639,6 +2653,14 @@ class _UiStatusWidget(QtWidgets.QWidget):
         resin_fan.setChecked(bool(external_defaults["resin_fan_enabled"]))
         fiber_fan = QtWidgets.QCheckBox()
         fiber_fan.setChecked(bool(external_defaults["fiber_fan_enabled"]))
+        fiber_corner_comp = QtWidgets.QCheckBox()
+        fiber_corner_comp.setChecked(
+            bool(external_defaults["fiber_corner_outer_arc_compensation_enabled"])
+        )
+        fiber_corner_cap_rate = QtWidgets.QCheckBox()
+        fiber_corner_cap_rate.setChecked(
+            bool(external_defaults["fiber_corner_cap_extrusion_rate"])
+        )
 
         first_layer_group, first_layer_grid = _external_param_group("首层速度")
         _add_external_rows(
@@ -2757,9 +2779,53 @@ class _UiStatusWidget(QtWidgets.QWidget):
                     "fiber_fan_enabled",
                     "风扇",
                     fiber_fan,
-                    None,
-                    "",
-                    QtWidgets.QLabel(""),
+                    "fiber_corner_outer_arc_compensation_enabled",
+                    "拐角外圈补偿",
+                    fiber_corner_comp,
+                ),
+                (
+                    "fiber_corner_effective_half_width_mm",
+                    "拐角有效半宽 mm",
+                    _external_spin(
+                        external_defaults["fiber_corner_effective_half_width_mm"],
+                        minimum=0.0,
+                        maximum=50.0,
+                    ),
+                    "fiber_corner_cap_extrusion_rate",
+                    "外圈送丝速率封顶",
+                    fiber_corner_cap_rate,
+                ),
+                (
+                    "fiber_corner_straight_radius_mm",
+                    "直道判定半径 mm",
+                    _external_spin(
+                        external_defaults["fiber_corner_straight_radius_mm"],
+                        minimum=0.1,
+                        maximum=1000.0,
+                    ),
+                    "fiber_corner_full_radius_mm",
+                    "满补偿半径 mm",
+                    _external_spin(
+                        external_defaults["fiber_corner_full_radius_mm"],
+                        minimum=0.1,
+                        maximum=1000.0,
+                    ),
+                ),
+                (
+                    "fiber_corner_max_extrusion_scale",
+                    "拐角最大挤出倍率",
+                    _external_spin(
+                        external_defaults["fiber_corner_max_extrusion_scale"],
+                        minimum=1.0,
+                        maximum=5.0,
+                    ),
+                    "fiber_corner_curvature_window_mm",
+                    "曲率滑窗长度 mm",
+                    _external_spin(
+                        external_defaults["fiber_corner_curvature_window_mm"],
+                        minimum=0.1,
+                        maximum=50.0,
+                    ),
                 ),
             ],
         )
@@ -5501,6 +5567,25 @@ class _UiStatusWidget(QtWidgets.QWidget):
                 start_accel_s=values["fiber_start_accel_s"].value(),
                 temperature_c=values["fiber_temperature_c"].value(),
                 fan_enabled=values["fiber_fan_enabled"].isChecked(),
+                corner_outer_arc_compensation_enabled=values[
+                    "fiber_corner_outer_arc_compensation_enabled"
+                ].isChecked(),
+                corner_effective_half_width_mm=values[
+                    "fiber_corner_effective_half_width_mm"
+                ].value(),
+                corner_straight_radius_mm=values[
+                    "fiber_corner_straight_radius_mm"
+                ].value(),
+                corner_full_radius_mm=values["fiber_corner_full_radius_mm"].value(),
+                corner_max_extrusion_scale=values[
+                    "fiber_corner_max_extrusion_scale"
+                ].value(),
+                corner_curvature_window_mm=values[
+                    "fiber_corner_curvature_window_mm"
+                ].value(),
+                corner_cap_extrusion_rate=values[
+                    "fiber_corner_cap_extrusion_rate"
+                ].isChecked(),
             ),
             travel_feed_mm_s=values["travel_feed_mm_s"].value(),
             first_layer_travel_feed_mm_s=values["first_layer_travel_feed_mm_s"].value(),

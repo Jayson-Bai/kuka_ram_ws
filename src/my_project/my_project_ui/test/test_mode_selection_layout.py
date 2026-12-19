@@ -1028,3 +1028,19 @@ def test_external_npz_part_exports_have_directory_preview_entry():
     )[0]
     assert "preview_root = _npz_preview_root_from_path(launch_path)" in selector
     assert "self._selected_npz_dir_input.setText(preview_root or npz_file)" in selector
+
+
+
+def test_external_npz_ui_exposes_fiber_corner_outer_arc_compensation_controls():
+    src = _source()
+
+    for key in (
+        "fiber_corner_outer_arc_compensation_enabled",
+        "fiber_corner_effective_half_width_mm",
+        "fiber_corner_straight_radius_mm",
+        "fiber_corner_full_radius_mm",
+        "fiber_corner_max_extrusion_scale",
+        "fiber_corner_curvature_window_mm",
+        "fiber_corner_cap_extrusion_rate",
+    ):
+        assert f'"{key}"' in src
