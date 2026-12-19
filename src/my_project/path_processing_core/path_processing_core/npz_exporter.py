@@ -37,6 +37,43 @@ from .resin_wipe import command_resin_wipes, wipe_target_y
 from .resin_extrusion import command_resin_boundaries
 
 
+def _command_print_max_z(cmd) -> Optional[float]:
+    """Return the maximum raw Z of a spatial PRINT/PRINT_FIT command, or None."""
+    if isinstance(cmd, MoveCommand):
+        if cmd.is_pure_state_change or cmd.type not in ("PRINT", "PRINT_FIT"):
+            return None
+        return max(float(cmd.start_pos.z), float(cmd.pos.z))
+    if isinstance(cmd, GlobalCurveCommand):
+        if cmd.type not in ("PRINT", "PRINT_FIT"):
+            return None
+        zs = [float(cmd.start_pos.z)]
+        zs.extend(float(cp.z) for cp in cmd.control_points)
+        return max(zs)
+    return None
+
+
+def _compute_post_cut_tool_change_safe_lift(
+    start_z: float,
+    printed_max_ref_z: Optional[float],
+    resin_z_offset: float,
+    tool_offset_z: float,
+    safe_lift_mm: float,
+) -> float:
+    """Compute extra Z lift when switching fiber -> resin directly after CUT."""
+    safe_lift = max(0.0, float(safe_lift_mm))
+    ref_max_z = (
+        float(start_z) - float(tool_offset_z)
+        if printed_max_ref_z is None
+        else float(printed_max_ref_z) + float(resin_z_offset)
+    )
+    target_z = max(
+        float(start_z),
+        ref_max_z + safe_lift,
+        ref_max_z + float(tool_offset_z) + safe_lift,
+    )
+    return max(0.0, target_z - float(start_z))
+
+
 @dataclass
 class CsvRow:
     seq: int
@@ -1816,13 +1853,21 @@ def export_npz(
     }]
     block_id_by_command_index = {}
     scan_tool = int(initial_tool_id)
+    scan_printed_max_z: Optional[float] = None
+    scan_at_cut_lifted = False
     next_block_id = 2
     for command_index, command in enumerate(parsed_commands):
         if isinstance(command, ToolChangeCommand):
             mapped = _map_gcode_tool(command.tool)
             if mapped != scan_tool:
                 block_id_by_command_index[command_index] = next_block_id
-                injection_blocks.append({
+                after_fiber_cut = (
+                    scan_tool == 1
+                    and mapped == 2
+                    and scan_at_cut_lifted
+                    and command_index not in resin_wipes
+                )
+                block_entry = {
                     "id": next_block_id,
                     "kind": "tool_change",
                     "command_index": command_index,
@@ -1838,9 +1883,15 @@ def export_npz(
                     "target_tool_id": int(mapped),
                     **({"resin_end_wipe": resin_wipes[command_index]}
                        if command_index in resin_wipes else {}),
-                })
+                }
+                if after_fiber_cut:
+                    block_entry["after_fiber_cut"] = True
+                    if scan_printed_max_z is not None:
+                        block_entry["printed_max_ref_z"] = float(scan_printed_max_z)
+                injection_blocks.append(block_entry)
                 next_block_id += 1
                 scan_tool = mapped
+                scan_at_cut_lifted = False
         elif isinstance(command, MCommand) and command.code.upper() == "CUT":
             block_id_by_command_index[command_index] = next_block_id
             injection_blocks.append({
@@ -1859,6 +1910,22 @@ def export_npz(
                 ],
             })
             next_block_id += 1
+            if scan_tool == 1:
+                scan_at_cut_lifted = True
+        else:
+            cmd_print_z = _command_print_max_z(command)
+            if cmd_print_z is not None:
+                scan_printed_max_z = (
+                    cmd_print_z
+                    if scan_printed_max_z is None
+                    else max(scan_printed_max_z, cmd_print_z)
+                )
+                scan_at_cut_lifted = False
+            elif (
+                (isinstance(command, MoveCommand) and not command.is_pure_state_change)
+                or isinstance(command, GlobalCurveCommand)
+            ):
+                scan_at_cut_lifted = False
     manifest_json = json.dumps({
         "format": "core_npz_local_injection_v1",
         "schema_version": 1,
@@ -1917,9 +1984,14 @@ def export_npz(
     if not delay_resin_z_compensation:
         _append_resin_z_print_compensation(0, 0)
 
+    printed_max_ref_z: Optional[float] = None
+    at_cut_lifted_pose = False
+
     for idx, cmd in enumerate(parsed_commands):
         if progress_callback and total_cmds > 0 and idx % 200 == 0:
             progress_callback(idx / total_cmds)
+
+        raw_print_max_z = _command_print_max_z(cmd)
 
         # ---- 偏置补偿：对 Tool 1 的所有轨迹应用坐标偏置 ----
         ox = oy = oz = 0.0
@@ -1980,55 +2052,73 @@ def export_npz(
                     # The head-offset horizontal component is merged into the
                     # single post-event bridge travel instead of a separate
                     # pre-change horizontal move.
+                    # When switching fiber -> resin directly after a fiber CUT
+                    # lift, reuse the CUT high pose and only top up any needed
+                    # clearance above the highest printed layer.
+                    last_row = last_pose
                     safe_lift = max(0.0, float(tool_change_safe_lift_mm))
-                    if safe_lift > 1e-9 or idx in resin_wipes:
-                        last_row = last_pose
-                        if last_row is not None:
-                            from .types import Position as _Pos
-                            start_p = _Pos(last_row.x, last_row.y, last_row.z,
-                                           last_row.a, last_row.b, last_row.c)
-                            if idx in resin_wipes:
-                                wipe_end = _Pos(
-                                    start_p.x, wipe_target_y(start_p.y, resin_wipes[idx]),
-                                    start_p.z, start_p.a, start_p.b, start_p.c,
-                                )
-                                wipe_gc = GlobalCurveCommand(
-                                    type="TRAVEL", cmd="SPLINE", start_pos=start_p,
-                                    control_points=[wipe_end, wipe_end, wipe_end],
-                                    e_val=last_row.e, delta_e=0.0,
-                                    feedrate=default_feed_mm_s * 60.0,
-                                    line=cmd.line, raw="resin_layer_end_y_wipe",
-                                    constraints=[], original_moves=[],
-                                )
-                                _append_sample(
-                                    wipe_gc, cmd.layer, cmd.subtype, occ,
-                                    marker_block_id=active_injection_block_id,
-                                    marker_role=injection_role_map["tool_change_pre"],
-                                )
-                                start_p = wipe_end
-                            if safe_lift > 1e-9:
-                                lifted_p = _Pos(start_p.x, start_p.y, start_p.z + safe_lift,
-                                                start_p.a, start_p.b, start_p.c)
-                                lift_gc = GlobalCurveCommand(
-                                    type="TRAVEL",
-                                    cmd="SPLINE",
-                                    start_pos=start_p,
-                                    control_points=[lifted_p, lifted_p, lifted_p],
-                                    e_val=last_row.e,
-                                    delta_e=0.0,
-                                    feedrate=default_feed_mm_s * 60.0,
-                                    line=cmd.line,
-                                    raw="tool_change_safe_lift",
-                                    constraints=[],
-                                    original_moves=[],
-                                )
-                                _append_sample(
-                                    lift_gc, cmd.layer, cmd.subtype, occ,
-                                    marker_block_id=active_injection_block_id,
-                                    marker_role=injection_role_map["tool_change_pre"],
-                                )
+                    effective_safe_lift = safe_lift
+                    if (
+                        last_row is not None
+                        and current_tool == 1
+                        and mapped_tool == 2
+                        and at_cut_lifted_pose
+                        and idx not in resin_wipes
+                    ):
+                        effective_safe_lift = _compute_post_cut_tool_change_safe_lift(
+                            last_row.z,
+                            printed_max_ref_z,
+                            resin_z_offset,
+                            float(tool_offset[2]),
+                            safe_lift,
+                        )
+                    if (effective_safe_lift > 1e-9 or idx in resin_wipes) and last_row is not None:
+                        from .types import Position as _Pos
+                        start_p = _Pos(last_row.x, last_row.y, last_row.z,
+                                       last_row.a, last_row.b, last_row.c)
+                        if idx in resin_wipes:
+                            wipe_end = _Pos(
+                                start_p.x, wipe_target_y(start_p.y, resin_wipes[idx]),
+                                start_p.z, start_p.a, start_p.b, start_p.c,
+                            )
+                            wipe_gc = GlobalCurveCommand(
+                                type="TRAVEL", cmd="SPLINE", start_pos=start_p,
+                                control_points=[wipe_end, wipe_end, wipe_end],
+                                e_val=last_row.e, delta_e=0.0,
+                                feedrate=default_feed_mm_s * 60.0,
+                                line=cmd.line, raw="resin_layer_end_y_wipe",
+                                constraints=[], original_moves=[],
+                            )
+                            _append_sample(
+                                wipe_gc, cmd.layer, cmd.subtype, occ,
+                                marker_block_id=active_injection_block_id,
+                                marker_role=injection_role_map["tool_change_pre"],
+                            )
+                            start_p = wipe_end
+                        if effective_safe_lift > 1e-9:
+                            lifted_p = _Pos(start_p.x, start_p.y, start_p.z + effective_safe_lift,
+                                            start_p.a, start_p.b, start_p.c)
+                            lift_gc = GlobalCurveCommand(
+                                type="TRAVEL",
+                                cmd="SPLINE",
+                                start_pos=start_p,
+                                control_points=[lifted_p, lifted_p, lifted_p],
+                                e_val=last_row.e,
+                                delta_e=0.0,
+                                feedrate=default_feed_mm_s * 60.0,
+                                line=cmd.line,
+                                raw="tool_change_safe_lift",
+                                constraints=[],
+                                original_moves=[],
+                            )
+                            _append_sample(
+                                lift_gc, cmd.layer, cmd.subtype, occ,
+                                marker_block_id=active_injection_block_id,
+                                marker_role=injection_role_map["tool_change_pre"],
+                            )
 
                     current_tool = mapped_tool
+                    at_cut_lifted_pose = False
                     _emit_event(
                         _PendingEvent(
                             event_type="tool_change_cf" if mapped_tool == 1 else "tool_change_resin",
@@ -2079,6 +2169,8 @@ def export_npz(
                         _append_cut_sequence(cmd, cmd.layer, cmd.subtype, occ, idx)
                     finally:
                         in_cut_sequence = False
+                    if current_tool == 1 and _mcommand_to_event(cmd, current_tool) is not None:
+                        at_cut_lifted_pose = True
                 else:
                     ev = _mcommand_to_event(cmd, current_tool)
                     if ev:
@@ -2105,6 +2197,13 @@ def export_npz(
         if isinstance(cmd, MoveCommand):
             if cmd.is_pure_state_change:
                 continue
+            at_cut_lifted_pose = False
+            if raw_print_max_z is not None:
+                printed_max_ref_z = (
+                    raw_print_max_z
+                    if printed_max_ref_z is None
+                    else max(printed_max_ref_z, raw_print_max_z)
+                )
             if (
                 pending_tool_change_bridge is not None
                 and last_pose is not None
@@ -2179,6 +2278,13 @@ def export_npz(
 
         if isinstance(cmd, GlobalCurveCommand):
             # 如果上游已提供曲线，先冲掉当前 Move 段，再直接采样
+            at_cut_lifted_pose = False
+            if raw_print_max_z is not None:
+                printed_max_ref_z = (
+                    raw_print_max_z
+                    if printed_max_ref_z is None
+                    else max(printed_max_ref_z, raw_print_max_z)
+                )
             flush_moves()
             layer = getattr(cmd, "layer", 0)
             subtype = getattr(cmd, "subtype", "UNKNOWN")

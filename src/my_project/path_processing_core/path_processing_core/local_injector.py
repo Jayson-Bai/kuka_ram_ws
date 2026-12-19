@@ -766,8 +766,146 @@ def _legacy_resin_tail_start(arrays, start, move_types, reset_code):
     return first
 
 
+def _optional_code(vocab: dict[int, str], name: str) -> int | None:
+    for value, text in vocab.items():
+        if text == name:
+            return int(value)
+    return None
+
+
+def _is_post_fiber_cut_tool_change(
+    arrays,
+    manifest: dict[str, Any],
+    roles: dict[int, str],
+    block: dict[str, Any],
+    start_index: int,
+    start_pose: np.ndarray,
+    target_tool: int,
+) -> bool:
+    """Return True when switching fiber -> resin directly from a CUT high pose."""
+    if int(target_tool) != 2 or block.get("resin_end_wipe") is not None:
+        return False
+    from_tool_raw = block.get("from_tool")
+    from_tool = (
+        int(from_tool_raw)
+        if from_tool_raw is not None
+        else int(arrays["tool_id"][start_index])
+    )
+    if from_tool != 1:
+        return False
+    if bool(block.get("after_fiber_cut", False)):
+        return True
+    cut_block_ids = {
+        int(item["id"])
+        for item in manifest.get("blocks", [])
+        if item.get("kind") == "cut"
+    }
+    if not cut_block_ids:
+        return False
+    cut_action_code = _optional_code(roles, "cut_action")
+    cut_event_code = _optional_code(roles, "cut_event")
+    cut_roles = {c for c in (cut_action_code, cut_event_code) if c is not None}
+    if not cut_roles:
+        return False
+    idx = int(start_index)
+    while idx >= 0:
+        bid = int(arrays["core_injection_block_id"][idx])
+        role_val = int(arrays["core_injection_role"][idx])
+        if int(arrays["event_flag"][idx]) != 0:
+            if bid in cut_block_ids and role_val in cut_roles:
+                return True
+            idx -= 1
+            continue
+        pose = _pose_from_arrays(arrays, idx)
+        if not np.allclose(pose, start_pose, rtol=0.0, atol=1e-5):
+            return False
+        if bid in cut_block_ids and role_val in cut_roles:
+            return True
+        idx -= 1
+    return False
+
+
+def _printed_max_ref_z_before(
+    arrays,
+    manifest: dict[str, Any],
+    roles: dict[int, str],
+    move_types: dict[int, str],
+    block: dict[str, Any],
+    start_index: int,
+    new_offset: np.ndarray,
+    new_resin: float,
+) -> float | None:
+    """Return highest already-printed Z in resin/part reference frame (+ new_resin)."""
+    recorded = block.get("printed_max_ref_z")
+    if recorded is not None:
+        try:
+            val = float(recorded)
+            if math.isfinite(val):
+                return val + float(new_resin)
+        except (TypeError, ValueError):
+            pass
+
+    end = int(start_index) + 1
+    if end <= 0:
+        return None
+    print_codes = [
+        c for name in ("PRINT", "PRINT_FIT")
+        if (c := _optional_code(move_types, name)) is not None
+    ]
+    if not print_codes:
+        return None
+    excluded_roles = [
+        c for name in (
+            "cut_event", "cut_action", "cut_post",
+            "tool_change_pre", "tool_change_event",
+            "tool_change_bridge", "tool_change_post",
+            "resin_z_compensation",
+        )
+        if (c := _optional_code(roles, name)) is not None
+    ]
+    event_flag = np.asarray(arrays["event_flag"][:end])
+    move_type = np.asarray(arrays["move_type"][:end])
+    role_arr = np.asarray(arrays["core_injection_role"][:end])
+    candidate = (event_flag == 0) & np.isin(move_type, print_codes)
+    if excluded_roles:
+        candidate &= ~np.isin(role_arr, excluded_roles)
+    if not np.any(candidate):
+        return None
+
+    use_hp = _has_high_precision(arrays)
+    x = np.asarray(arrays["x64" if use_hp else "x"][:end], dtype=np.float64)
+    y = np.asarray(arrays["y64" if use_hp else "y"][:end], dtype=np.float64)
+    z = np.asarray(arrays["z64" if use_hp else "z"][:end], dtype=np.float64)
+    path_id = np.asarray(arrays["path_id"][:end])
+    moving = np.zeros(end, dtype=bool)
+    if end >= 2:
+        step = np.sqrt(np.diff(x) ** 2 + np.diff(y) ** 2 + np.diff(z) ** 2)
+        same_seg = (
+            candidate[:-1]
+            & candidate[1:]
+            & (path_id[:-1] == path_id[1:])
+            & (step > 1e-6)
+        )
+        moving[:-1] |= same_seg
+        moving[1:] |= same_seg
+    spatial_print = candidate & moving
+    if not np.any(spatial_print):
+        return None
+
+    ref_z = z[spatial_print].copy()
+    if np.any(np.abs(new_offset) > 1e-12):
+        tools = np.asarray(arrays["tool_id"][:end])[spatial_print]
+        fiber_mask = tools == 1
+        if np.any(fiber_mask):
+            a = np.asarray(arrays["a64" if use_hp else "a"][:end], dtype=np.float64)[spatial_print][fiber_mask]
+            b = np.asarray(arrays["b64" if use_hp else "b"][:end], dtype=np.float64)[spatial_print][fiber_mask]
+            c = np.asarray(arrays["c64" if use_hp else "c"][:end], dtype=np.float64)[spatial_print][fiber_mask]
+            ref_z[fiber_mask] -= _rotated_reference_offsets(a, b, c, new_offset)[:, 2]
+    return float(np.max(ref_z))
+
+
 def _rebuild_tool(arrays, manifest, roles, move_types, block, new_offset, safe_lift, dt, feed,
-                  legacy_tail_reset_code=None):
+                  legacy_tail_reset_code=None, new_resin: float = 0.0):
     """Rebuild the Core-generated pre-tool rows and post-event RSI bridge."""
     bid = int(block["id"])
     pre_code = _code(roles, "tool_change_pre")
@@ -818,8 +956,27 @@ def _rebuild_tool(arrays, manifest, roles, move_types, block, new_offset, safe_l
     # horizontal component is no longer moved before the lift; it is merged
     # into the single post-event bridge travel to the next path start, whose
     # destination already carries the target-head frame.
+    # When switching fiber -> resin directly after a fiber CUT lift, reuse the
+    # CUT high pose and only top up the shortfall needed so both heads clear
+    # the highest printed surface by ``safe_lift``.
+    effective_safe_lift = max(0.0, float(safe_lift))
+    if _is_post_fiber_cut_tool_change(
+        arrays, manifest, roles, block, start_index, start, target_tool
+    ):
+        ref_max_z = _printed_max_ref_z_before(
+            arrays, manifest, roles, move_types, block, start_index,
+            new_offset, new_resin,
+        )
+        if ref_max_z is None:
+            ref_max_z = float(start[2]) - float(new_offset[2])
+        target_z = max(
+            float(start[2]),
+            float(ref_max_z) + effective_safe_lift,
+            float(ref_max_z) + float(new_offset[2]) + effective_safe_lift,
+        )
+        effective_safe_lift = max(0.0, target_z - float(start[2]))
     lifted = wiped.copy()
-    lifted[2] += max(0.0, float(safe_lift))
+    lifted[2] += effective_safe_lift
     target = lifted.copy()
     rows = []
     if specification is not None:
@@ -831,7 +988,7 @@ def _rebuild_tool(arrays, manifest, roles, move_types, block, new_offset, safe_l
             arrays, event_index, samples, bid, pre_code,
             _code(move_types, "TRAVEL"), int(arrays["tool_id"][start_index]),
         ))
-    if safe_lift > 1e-9:
+    if effective_safe_lift > 1e-9:
         samples = _sample_segment(
             wiped, lifted, start_e, 0.0,
             raw="tool_change_safe_lift", feed_mm_s=feed, dt=dt,
@@ -1956,6 +2113,7 @@ def _inject_npz(input_path: str | Path, output_path: str | Path | None = None, *
                     _code(event_vocab, "extrude_reset")
                     if int(block["id"]) in wipe_migrations else None
                 ),
+                new_resin=new_resin,
             )
     _reassign_path_ids(arrays, roles, move_types, current_resin, new_resin)
     _repair(arrays, dt)
