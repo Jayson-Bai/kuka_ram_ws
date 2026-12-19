@@ -35,6 +35,10 @@ from .rsi_timing import RsiTimingAccumulator
 from .rsi_validation import validate_final_npz
 from .resin_wipe import command_resin_wipes, wipe_target_y
 from .resin_extrusion import command_resin_boundaries
+from .fiber_corner_extrusion import (
+    active_fiber_corner_config,
+    parse_fiber_corner_config,
+)
 
 
 def _command_print_max_z(cmd) -> Optional[float]:
@@ -176,6 +180,7 @@ def export_npz(
     cut_travel_delay_s: float = 1.0,
     fiber_retract_length_mm: float | None = None,
     external_npz_cut_absolute_e: bool = False,
+    fiber_corner_compensation=None,
 ) -> dict:
     """
     导出 npz（分片）.
@@ -188,6 +193,8 @@ def export_npz(
     tool_offset = _validated_direct_tool_offset(parsed_commands, tool_offset)
     if not math.isclose(float(dt), 0.004, rel_tol=0.0, abs_tol=1e-12):
         raise ValueError("final NPZ export requires a fixed 4 ms RSI period (dt=0.004)")
+    parsed_fiber_corner_comp = parse_fiber_corner_config(fiber_corner_compensation)
+    active_fiber_corner_comp = active_fiber_corner_config(parsed_fiber_corner_comp)
     t_total_start = time.perf_counter()
     timing = RsiTimingAccumulator(dt)
     timings = {
@@ -666,6 +673,14 @@ def export_npz(
             "target_velocity": target_velocity,
             "profile": sample_profile,
         }
+        if (
+            active_fiber_corner_comp is not None
+            and current_tool == 1
+            and not in_cut_sequence
+            and gc.type in ("PRINT", "PRINT_FIT")
+            and float(gc.delta_e) > 0.0
+        ):
+            sample_kwargs["fiber_corner_compensation"] = active_fiber_corner_comp
         time_acc_s = getattr(gc, "time_acc_s", None)
         if time_acc_s is not None and float(time_acc_s) > 0.0:
             sample_kwargs["t_acc"] = float(time_acc_s)
@@ -1265,7 +1280,10 @@ def export_npz(
         work_buffer = _merge_collinear_wall_moves(
             _rebuild_solid_infill_core(_sanitize_solid_infill_endpoints(buffer))
         )
-        if work_buffer and _is_wall_outline_subtype(work_buffer[0].subtype):
+        if work_buffer and work_buffer[0].subtype == "FIBER_PRINT":
+            # Fiber geometry is authored by the input path (aligned with local slicer Core).
+            gc_list = [_make_polyline_gc(work_buffer, " | fiber_source_polyline")]
+        elif work_buffer and _is_wall_outline_subtype(work_buffer[0].subtype):
             gc_list = [_make_polyline_gc(work_buffer, " | wall_polyline")]
         elif work_buffer and _should_disable_spline_for_subtype(work_buffer[0].subtype):
             t0 = time.perf_counter()
@@ -1943,6 +1961,11 @@ def export_npz(
             "cut_sync_version": 1,
             "fiber_retract_length_mm": None if fiber_retract_length_mm is None else float(fiber_retract_length_mm),
             "default_feed_mm_s": float(default_feed_mm_s),
+            **(
+                {"fiber_corner_compensation": active_fiber_corner_comp.to_dict()}
+                if active_fiber_corner_comp is not None
+                else {}
+            ),
         },
         "overrideable_parameters": [
             "tool_offset", "resin_z_print_compensation_mm",

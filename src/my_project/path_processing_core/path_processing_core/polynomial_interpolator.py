@@ -13,7 +13,18 @@ import bisect
 import math
 import time
 
+import numpy as np
+
 from .types import Position, GlobalCurveCommand
+from .fiber_corner_extrusion import (
+    FiberCornerCompensationConfig,
+    active_fiber_corner_config,
+    apply_corner_extrusion_profile,
+    compute_smoothed_timing_increments,
+    kuka_abc_tool_normals,
+    quaternion_tool_normals,
+    subdivide_polyline_for_corner_analysis,
+)
 from .kuka_orientation import (
     kuka_abc_to_quaternion,
     quaternion_slerp,
@@ -302,6 +313,196 @@ def _compute_time_profile(length: float, target_v: float, t_acc: float, t_dec: f
     return total_time, t_flat
 
 
+def _interpolate_mapped_value(
+    u: float,
+    u_list: List[float],
+    values: List[float],
+    index: int,
+) -> float:
+    index = max(0, min(index, len(u_list) - 2))
+    u0 = u_list[index]
+    u1 = u_list[index + 1]
+    if abs(u1 - u0) <= 1e-12:
+        return float(values[index])
+    ratio = max(0.0, min(1.0, (u - u0) / (u1 - u0)))
+    return float(values[index]) + (float(values[index + 1]) - float(values[index])) * ratio
+
+
+def _prepare_polyline_corner_compensation(
+    points: List[Position],
+    seg_lengths: List[float],
+    total_length: float,
+    *,
+    start_e: float,
+    delta_e: float,
+    target_velocity: float,
+    t_acc: float,
+    t_dec: float,
+    corner_config: FiberCornerCompensationConfig,
+):
+    """Build subdivided polyline grid, outer-arc compensated E, and look-ahead timing."""
+    n_pts = len(points)
+    pts_xyz = np.array([(p.x, p.y, p.z) for p in points], dtype=np.float64)
+    cum_s = np.empty(n_pts, dtype=np.float64)
+    cum_s[0] = 0.0
+    if n_pts > 1:
+        cum_s[1:] = np.cumsum(np.asarray(seg_lengths, dtype=np.float64))
+    base_e_vertices = start_e + float(delta_e) * (cum_s / float(total_length))
+
+    grid_xyz, grid_s, grid_base_e, grid_seg_idx, grid_local_t = (
+        subdivide_polyline_for_corner_analysis(
+            pts_xyz,
+            seg_lengths,
+            base_e_vertices,
+            corner_config.analysis_step_mm(),
+        )
+    )
+    all_const_orient = all(
+        p.a == points[0].a and p.b == points[0].b and p.c == points[0].c
+        for p in points[1:]
+    )
+    n_grid = len(grid_s)
+    if all_const_orient:
+        p0 = points[0]
+        grid_points = [
+            Position(x, y, z, p0.a, p0.b, p0.c)
+            for x, y, z in grid_xyz.tolist()
+        ]
+        if abs(p0.b) <= 1e-12 and abs(p0.c) <= 1e-12:
+            grid_normals = None
+        else:
+            n0 = kuka_abc_tool_normals(
+                np.array([p0.a], dtype=np.float64),
+                np.array([p0.b], dtype=np.float64),
+                np.array([p0.c], dtype=np.float64),
+            )[0]
+            grid_normals = np.broadcast_to(n0, (n_grid, 3))
+    else:
+        point_qs = [kuka_abc_to_quaternion(p.a, p.b, p.c) for p in points]
+        grid_points = []
+        grid_qs = []
+        previous_abc = (points[0].a, points[0].b, points[0].c)
+        for xyz_row, seg_i, loc_t in zip(
+            grid_xyz.tolist(), grid_seg_idx.tolist(), grid_local_t.tolist()
+        ):
+            q = quaternion_slerp(point_qs[seg_i], point_qs[seg_i + 1], loc_t)
+            pa, pb, pc = quaternion_to_kuka_abc(q, near_deg=previous_abc)
+            previous_abc = (pa, pb, pc)
+            grid_qs.append(q)
+            grid_points.append(Position(xyz_row[0], xyz_row[1], xyz_row[2], pa, pb, pc))
+        grid_normals = quaternion_tool_normals(grid_qs)
+
+    comp_e, _, timing_scales = apply_corner_extrusion_profile(
+        grid_xyz,
+        grid_s,
+        grid_normals,
+        grid_base_e,
+        corner_config,
+    )
+    grid_seg_lengths = np.diff(grid_s).tolist()
+    timing_seg_lengths = compute_smoothed_timing_increments(
+        grid_seg_lengths,
+        target_velocity=target_velocity,
+        t_acc=t_acc,
+        t_dec=t_dec,
+        timing_scales=timing_scales,
+    )
+    return grid_points, grid_seg_lengths, timing_seg_lengths, comp_e.tolist()
+
+
+def _prepare_spline_corner_compensation(
+    ctrl: List[Position],
+    degree: int,
+    u_list: List[float],
+    len_list: List[float],
+    total_length: float,
+    knots: List[float],
+    *,
+    constant_orientation: bool,
+    start_q,
+    end_q,
+    fixed_abc: tuple[float, float, float],
+    start_e: float,
+    delta_e: float,
+    target_velocity: float,
+    t_acc: float,
+    t_dec: float,
+    corner_config: FiberCornerCompensationConfig,
+):
+    """Build fine arc map, outer-arc compensated E, and look-ahead timing for a B-spline."""
+    step_cap = corner_config.analysis_step_mm()
+    len_arr = np.asarray(len_list, dtype=np.float64)
+    if len_arr.size >= 2 and float(np.max(np.diff(len_arr))) > step_cap * 1.25:
+        needed_samples = min(
+            200_000,
+            max(len(u_list) - 1, int(math.ceil(total_length / step_cap))),
+        )
+        if needed_samples > len(u_list) - 1:
+            u_list, len_list, total_length, knots = _build_arc_length_map(
+                ctrl, degree=degree, samples=needed_samples
+            )
+            len_arr = np.asarray(len_list, dtype=np.float64)
+
+    n_ctrl = len(ctrl)
+    ctrl_xyzabc = _split_ctrl_components(ctrl)
+    map_xyz = np.empty((len(u_list), 3), dtype=np.float64)
+    span = degree
+    for idx_i, u_val in enumerate(u_list):
+        pos, span = _eval_bspline_point(
+            u_val, degree, knots, ctrl_xyzabc, n_ctrl, span
+        )
+        map_xyz[idx_i, 0] = pos.x
+        map_xyz[idx_i, 1] = pos.y
+        map_xyz[idx_i, 2] = pos.z
+
+    if constant_orientation:
+        fixed_a, fixed_b, fixed_c = fixed_abc
+        if abs(fixed_b) <= 1e-12 and abs(fixed_c) <= 1e-12:
+            map_normals = None
+        else:
+            n0 = kuka_abc_tool_normals(
+                np.array([fixed_a], dtype=np.float64),
+                np.array([fixed_b], dtype=np.float64),
+                np.array([fixed_c], dtype=np.float64),
+            )[0]
+            map_normals = np.broadcast_to(n0, (len(u_list), 3))
+    else:
+        map_qs = [
+            quaternion_slerp(start_q, end_q, s_val / total_length)
+            for s_val in len_list
+        ]
+        map_normals = quaternion_tool_normals(map_qs)
+
+    map_base_e = start_e + float(delta_e) * (len_arr / float(total_length))
+    comp_e_arr, _, timing_scales = apply_corner_extrusion_profile(
+        map_xyz,
+        len_arr,
+        map_normals,
+        map_base_e,
+        corner_config,
+    )
+    timing_increments = compute_smoothed_timing_increments(
+        np.diff(len_arr),
+        target_velocity=target_velocity,
+        t_acc=t_acc,
+        t_dec=t_dec,
+        timing_scales=timing_scales,
+    )
+    timing_len_list = [0.0]
+    for inc in timing_increments:
+        timing_len_list.append(timing_len_list[-1] + inc)
+    total_timing_length = timing_len_list[-1]
+    return (
+        u_list,
+        len_list,
+        total_length,
+        knots,
+        timing_len_list,
+        total_timing_length,
+        comp_e_arr.tolist(),
+    )
+
+
 # -------------------------- 采样主逻辑 --------------------------
 
 def sample_global_curve_iter(
@@ -311,16 +512,24 @@ def sample_global_curve_iter(
     t_acc: float = 2.0,
     t_dec: float = 2.0,
     profile: Optional[dict] = None,
+    fiber_corner_compensation=None,
 ):
     """
     对一条全局 B 样条进行时间参数化并采样（生成器）.
 
     - 入口/出口 v/a/jerk 均为 0，对称加/减速时间固定。
     - 匀速段无法满足时自动退化为对称 S 曲线（速度整体下降，不超速）。
-    - 挤出按弧长比例分配，保持绝对挤出量不变。
+    - 挤出按弧长比例分配，保持绝对挤出量不变；启用拐角外圈补偿时在弯曲处按测地曲率平滑提升。
     """
     if curve is None:
         return
+
+    corner_config = active_fiber_corner_config(fiber_corner_compensation)
+    apply_corner_comp = (
+        corner_config is not None
+        and curve.type != "TRAVEL"
+        and float(curve.delta_e) > 0.0
+    )
 
     ctrl = [curve.start_pos] + curve.control_points
     degree = 3
@@ -359,16 +568,43 @@ def sample_global_curve_iter(
             )
             return
 
-        total_time, _ = _compute_time_profile(total_length, target_velocity, t_acc, t_dec)
+        start_e = curve.e_val - curve.delta_e
+        e_profile = None
+        if apply_corner_comp:
+            assert corner_config is not None
+            (
+                points,
+                seg_lengths,
+                timing_seg_lengths,
+                e_profile,
+            ) = _prepare_polyline_corner_compensation(
+                points,
+                seg_lengths,
+                total_length,
+                start_e=start_e,
+                delta_e=curve.delta_e,
+                target_velocity=target_velocity,
+                t_acc=t_acc,
+                t_dec=t_dec,
+                corner_config=corner_config,
+            )
+            total_timing_length = sum(timing_seg_lengths)
+        else:
+            timing_seg_lengths = seg_lengths
+            total_timing_length = total_length
+
+        total_time, _ = _compute_time_profile(
+            total_timing_length, target_velocity, t_acc, t_dec
+        )
         if total_time <= 0.0:
             return
         num_steps = int(math.ceil(total_time / dt))
         corrected_total_time = num_steps * dt
-        start_e = curve.e_val - curve.delta_e
         current_e = start_e
         prev_s = 0.0
         seg_idx = 0
         seg_start_s = 0.0
+        seg_start_timing = 0.0
 
         for i in range(num_steps + 1):
             t = i * dt
@@ -377,17 +613,24 @@ def sample_global_curve_iter(
             if i == num_steps:
                 s_norm_clamped = 1.0
 
-            curr_s = s_norm_clamped * total_length
+            curr_timing = s_norm_clamped * total_timing_length
             while (
-                seg_idx < len(seg_lengths) - 1
-                and curr_s > seg_start_s + seg_lengths[seg_idx]
+                seg_idx < len(timing_seg_lengths) - 1
+                and curr_timing > seg_start_timing + timing_seg_lengths[seg_idx]
             ):
                 seg_start_s += seg_lengths[seg_idx]
+                seg_start_timing += timing_seg_lengths[seg_idx]
                 seg_idx += 1
 
             seg_len = seg_lengths[seg_idx]
-            local = 0.0 if seg_len <= 1e-9 else (curr_s - seg_start_s) / seg_len
+            timing_seg_len = timing_seg_lengths[seg_idx]
+            local = (
+                0.0
+                if timing_seg_len <= 1e-12
+                else (curr_timing - seg_start_timing) / timing_seg_len
+            )
             local = max(0.0, min(1.0, local))
+            curr_s = seg_start_s + local * seg_len
             start = points[seg_idx]
             end = points[seg_idx + 1]
             pos = Position(
@@ -400,8 +643,18 @@ def sample_global_curve_iter(
             )
 
             delta_s = curr_s - prev_s
-            delta_e = curve.delta_e * (delta_s / total_length)
-            current_e += delta_e
+            if e_profile is None:
+                delta_e = curve.delta_e * (delta_s / total_length)
+                current_e += delta_e
+            else:
+                target_e = e_profile[seg_idx] + (
+                    e_profile[seg_idx + 1] - e_profile[seg_idx]
+                ) * local
+                delta_e = target_e - current_e
+                if delta_e < 0.0:
+                    delta_e = 0.0
+                    target_e = current_e
+                current_e = target_e
             prev_s = curr_s
             feed_mm_s = delta_s / dt if dt > 0 else 0.0
             feed_mm_min = feed_mm_s * 60.0
@@ -534,16 +787,6 @@ def sample_global_curve_iter(
         )
         return
 
-    # 时间规划
-    total_time, t_flat = _compute_time_profile(total_length, target_velocity, t_acc, t_dec)
-    if total_time <= 0.0:
-        return
-
-    num_steps = int(math.ceil(total_time / dt))
-    corrected_total_time = num_steps * dt
-    start_e = curve.e_val - curve.delta_e
-    current_e = start_e
-
     # 姿态：仅用起点/终点做 slerp
     end_pos = ctrl[-1]
     start_q = kuka_abc_to_quaternion(
@@ -564,6 +807,51 @@ def sample_global_curve_iter(
     fixed_a = curve.start_pos.a
     fixed_b = curve.start_pos.b
     fixed_c = curve.start_pos.c
+    start_e = curve.e_val - curve.delta_e
+
+    comp_e_list = None
+    if apply_corner_comp:
+        assert corner_config is not None
+        (
+            u_list,
+            len_list,
+            total_length,
+            knots,
+            timing_len_list,
+            total_timing_length,
+            comp_e_list,
+        ) = _prepare_spline_corner_compensation(
+            ctrl,
+            degree,
+            u_list,
+            len_list,
+            total_length,
+            knots,
+            constant_orientation=constant_orientation,
+            start_q=start_q,
+            end_q=end_q,
+            fixed_abc=(fixed_a, fixed_b, fixed_c),
+            start_e=start_e,
+            delta_e=curve.delta_e,
+            target_velocity=target_velocity,
+            t_acc=t_acc,
+            t_dec=t_dec,
+            corner_config=corner_config,
+        )
+    else:
+        timing_len_list = len_list
+        total_timing_length = total_length
+
+    # 时间规划
+    total_time, t_flat = _compute_time_profile(
+        total_timing_length, target_velocity, t_acc, t_dec
+    )
+    if total_time <= 0.0:
+        return
+
+    num_steps = int(math.ceil(total_time / dt))
+    corrected_total_time = num_steps * dt
+    current_e = start_e
 
     prev_s = 0.0
     lookup_idx = 0
@@ -575,10 +863,19 @@ def sample_global_curve_iter(
         if i == num_steps:
             s_norm_clamped = 1.0  # 确保最后一点落在终点
 
-        curr_s = s_norm_clamped * total_length
+        curr_timing_length = s_norm_clamped * total_timing_length
         t_lookup0 = time.perf_counter()
         u, lookup_idx = _lookup_u_from_target_len_monotonic(
-            curr_s, u_list, len_list, total_length, lookup_idx
+            curr_timing_length,
+            u_list,
+            timing_len_list,
+            total_timing_length,
+            lookup_idx,
+        )
+        curr_s = (
+            curr_timing_length
+            if comp_e_list is None
+            else _interpolate_mapped_value(u, u_list, len_list, lookup_idx)
         )
         if profile is not None:
             profile["sample_lookup_s"] += time.perf_counter() - t_lookup0
@@ -595,7 +892,12 @@ def sample_global_curve_iter(
             p.b = fixed_b
             p.c = fixed_c
         else:
-            qs = quaternion_slerp(start_q, end_q, s_norm_clamped)
+            spatial_ratio = (
+                s_norm_clamped
+                if comp_e_list is None
+                else max(0.0, min(1.0, curr_s / total_length))
+            )
+            qs = quaternion_slerp(start_q, end_q, spatial_ratio)
             p.a, p.b, p.c = quaternion_to_kuka_abc(
                 qs,
                 near_deg=(curve.start_pos.a, curve.start_pos.b, curve.start_pos.c),
@@ -603,11 +905,26 @@ def sample_global_curve_iter(
         if profile is not None:
             profile["sample_pose_s"] += time.perf_counter() - t_pose0
 
-        # 挤出分配（按弧长比例）
+        # 挤出分配（启用拐角外圈补偿时沿补偿 E 表插值，否则按弧长比例）
         t_extrude0 = time.perf_counter()
         delta_s = curr_s - prev_s
-        delta_e = curve.delta_e * (delta_s / total_length)
-        current_e += delta_e
+        if comp_e_list is not None:
+            if i == 0:
+                target_e = comp_e_list[0]
+            elif i == num_steps:
+                target_e = comp_e_list[-1]
+            else:
+                target_e = _interpolate_mapped_value(
+                    u, u_list, comp_e_list, lookup_idx
+                )
+            delta_e = target_e - current_e
+            if delta_e < 0.0:
+                delta_e = 0.0
+                target_e = current_e
+            current_e = target_e
+        else:
+            delta_e = curve.delta_e * (delta_s / total_length)
+            current_e += delta_e
         prev_s = curr_s
 
         # 速度估计：用前一帧差分
@@ -636,6 +953,7 @@ def sample_global_curve(
     t_acc: float = 2.0,
     t_dec: float = 2.0,
     profile: Optional[dict] = None,
+    fiber_corner_compensation=None,
 ) -> List[InterpolatedPoint]:
     """对一条全局 B 样条进行时间参数化并采样（列表版，兼容旧调用）."""
     return list(
@@ -645,7 +963,8 @@ def sample_global_curve(
             target_velocity=target_velocity,
             t_acc=t_acc,
             t_dec=t_dec,
-            profile=profile))
+            profile=profile,
+            fiber_corner_compensation=fiber_corner_compensation))
 
 
 __all__ = [
