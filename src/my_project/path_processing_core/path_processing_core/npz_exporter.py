@@ -281,6 +281,7 @@ def export_npz(
         "tool_change_resin": 7,
         "cut": 8,
         "extrude_sync": 9,
+        "pause_material_change": 10,
     }
     move_type_keys = np.array(list(move_type_map.keys()), dtype="S32")
     move_type_vals = np.array(list(move_type_map.values()), dtype=np.uint8)
@@ -2554,6 +2555,7 @@ def _npz_exporter(output_path: str, rows: List[CsvRow], chunk_size: int) -> None
         "tool_change_resin": 7,
         "cut": 8,
         "extrude_sync": 9,
+        "pause_material_change": 10,
     }
     # 使用定长字节串，便于 C++ 侧 cnpy 读取
     move_type_keys = np.array(list(move_type_map.keys()), dtype="S32")
@@ -2684,6 +2686,10 @@ def _mcommand_to_event(cmd: MCommand, current_tool: int) -> Optional[_PendingEve
     if code == "CUT":
         payload = str(int(params.get("P", 1)))
         return _PendingEvent("cut", payload, src_line, tool_id)
+
+    if code == "PAUSE_MATERIAL_CHANGE":
+        raw_payload = str(params.get("P", cmd.raw or "PLA")).strip()[:32]
+        return _PendingEvent("pause_material_change", raw_payload or "PLA", src_line, tool_id)
 
     # 其他 M 指令：忽略（热床等）
     return None

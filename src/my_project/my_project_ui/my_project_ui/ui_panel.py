@@ -2061,6 +2061,16 @@ class _UiStatusWidget(QtWidgets.QWidget):
         btn_row.addWidget(self._btn_stop)
         control_layout.addLayout(btn_row)
 
+        self._material_change_banner = QtWidgets.QLabel("")
+        self._material_change_banner.setObjectName("materialChangeBanner")
+        self._material_change_banner.setWordWrap(True)
+        self._material_change_banner.setStyleSheet(
+            "background: #fffbeb; color: #92400e; border: 1px solid #f59e0b; "
+            "border-radius: 6px; padding: 8px 10px; font-weight: 600;"
+        )
+        self._material_change_banner.setVisible(False)
+        control_layout.addWidget(self._material_change_banner)
+
         latency_box = QtWidgets.QGroupBox("延迟匹配")
         latency_box.setObjectName("groupLatency")
         latency_box.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Maximum)
@@ -4239,6 +4249,18 @@ class _UiStatusWidget(QtWidgets.QWidget):
         state_color = self._STATE_COLORS.get(state_str, "#a0a0a0")
         self._set_value("System State", state_str, state_color)
         self._update_control_buttons(msg.state or "")
+        if hasattr(self, "_material_change_banner"):
+            if state_str == "MATERIAL_CHANGE_PAUSE":
+                target_mat = "PLA"
+                if msg.current_event_valid and (msg.current_event.payload or "").strip():
+                    target_mat = str(msg.current_event.payload).strip()
+                self._material_change_banner.setText(
+                    f"换料暂停：水溶支撑打印完成，喷头已抬升停靠并释放挤出机。"
+                    f"请手动更换为 {target_mat} 耗材后点击【继续】恢复打印。"
+                )
+                self._material_change_banner.setVisible(True)
+            else:
+                self._material_change_banner.setVisible(False)
 
         previous_tool_id = self._current_tool_id
         if msg.printhead_status_valid:
@@ -6160,13 +6182,18 @@ class _UiStatusWidget(QtWidgets.QWidget):
         "HEARTBEAT_LOST": "#b42318",
         "PAUSE_REQUESTED": "#b15e00",
         "PAUSE_READY": "#1a73e8",
+        "MATERIAL_CHANGE_PAUSE": "#d97706",
         "PAUSED": "#1a73e8",
         "ABORTING": "#b42318",
         "ABORTED": "#b42318",
     }
 
     def _update_control_buttons(self, state):
-        if state in ("PAUSE_REQUESTED", "PAUSE_READY", "PAUSED"):
+        if state == "PAUSE_REQUESTED":
+            self._btn_pause.setEnabled(False)
+            self._btn_resume.setEnabled(False)
+            self._btn_stop.setEnabled(True)
+        elif state in ("PAUSE_READY", "MATERIAL_CHANGE_PAUSE", "PAUSED"):
             self._btn_pause.setEnabled(False)
             self._btn_resume.setEnabled(True)
             self._btn_stop.setEnabled(True)

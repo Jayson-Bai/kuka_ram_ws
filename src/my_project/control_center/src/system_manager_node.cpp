@@ -35,6 +35,11 @@ using my_project_interfaces::msg::PrintTimingPlan;
 using my_project_interfaces::msg::RsiHeartBeat;
 using my_project_interfaces::msg::KukaStatus;
 
+namespace
+{
+constexpr uint32_t kSyntheticPauseEventSeqBase = 0xF0000000u;
+}  // namespace
+
 class SystemManagerNode : public rclcpp::Node
 {
   struct TimedEvent
@@ -68,6 +73,8 @@ public:
           system_command_ = "PAUSE_REQUESTED";
         } else if (msg->data == "PAUSE_READY") {
           system_command_ = "PAUSE_READY";
+        } else if (msg->data == "MATERIAL_CHANGE_PAUSE") {
+          system_command_ = "MATERIAL_CHANGE_PAUSE";
         } else if (msg->data == "PAUSE") {
           system_command_ = "PAUSED";
         } else if (msg->data == "RESUME") {
@@ -168,15 +175,17 @@ public:
           ev.event_type == msg->event_type &&
           ev.payload == msg->payload;
         };
-        // 先丢弃比当前触发序号小的事件
-        while (!event_queue_.empty() &&
-        event_queue_.front().trigger_seq < msg->trigger_seq)
-        {
-          event_queue_.pop_front();
-        }
-        // 再移除队头与当前触发事件完全一致的一条，避免 current/next 重复
-        if (!event_queue_.empty() && same_event(event_queue_.front())) {
-          event_queue_.pop_front();
+        if (msg->trigger_seq < kSyntheticPauseEventSeqBase) {
+          // 先丢弃比当前触发序号小的事件
+          while (!event_queue_.empty() &&
+          event_queue_.front().trigger_seq < msg->trigger_seq)
+          {
+            event_queue_.pop_front();
+          }
+          // 再移除队头与当前触发事件完全一致的一条，避免 current/next 重复
+          if (!event_queue_.empty() && same_event(event_queue_.front())) {
+            event_queue_.pop_front();
+          }
         }
       });
 

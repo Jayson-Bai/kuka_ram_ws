@@ -541,6 +541,9 @@ private:
     } else if (cmd == "PAUSE_READY") {
       paused_.store(true);
       RCLCPP_INFO(get_logger(), "center_node收到PAUSE_READY命令，暂停轨迹发布");
+    } else if (cmd == "MATERIAL_CHANGE_PAUSE") {
+      paused_.store(true);
+      RCLCPP_INFO(get_logger(), "center_node收到MATERIAL_CHANGE_PAUSE命令，暂停轨迹发布并保留队列");
     } else if (cmd == "PAUSE") {
       paused_.store(true);
       RCLCPP_INFO(get_logger(), "center_node收到PAUSE命令，暂停轨迹发布");

@@ -70,6 +70,8 @@ using runtime_logging::Whitelist;
 
 namespace {
 
+constexpr uint32_t kSyntheticPauseEventSeqBase = 0xF0000000u;
+
 std::string make_producer_epoch()
 {
   std::random_device rd;
@@ -436,6 +438,20 @@ private:
 
   void on_triggered_event(const PlannedEvent & ev)
   {
+    if (ev.event_type == "pause_material_change") {
+      invalidate_speed_adaptive_anchors_if_active();
+      invalidate_uniform_anchors_if_active();
+      std::string ev_info = "event:pause_material_change host_pause";
+      if (!ev.payload.empty()) {
+        ev_info += " payload=" + ev.payload;
+      }
+      RCLCPP_INFO(
+        get_logger(),
+        "收到换料暂停事件 pause_material_change (seq=%u, payload=%s)，不向单片机发送EV，等待操作员RESUME",
+        ev.trigger_seq, ev.payload.c_str());
+      publish_ready_state(ev_info);
+      return;
+    }
     const uint32_t wire_request_id =
       next_wire_request_id_.fetch_add(1, std::memory_order_relaxed);
     const std::string arg = ev.payload.empty() ? "0" : ev.payload;
@@ -557,6 +573,9 @@ private:
   void arm_uniform_post_reset_barrier_if_active(uint32_t trigger_seq)
   {
     if (dispatch_policy_ == "uniform_feedforward") {
+      if (trigger_seq >= kSyntheticPauseEventSeqBase) {
+        return;
+      }
       std::lock_guard<std::mutex> lk(extrude_forward_mutex_);
       uniform_.arm_post_reset_barrier(trigger_seq);
     }
@@ -873,6 +892,11 @@ private:
       invalidate_speed_adaptive_anchors_if_active();
       invalidate_uniform_anchors_if_active();
       RCLCPP_INFO(get_logger(), "uart_node收到PAUSE命令，停止挤出转发");
+    } else if (cmd == "MATERIAL_CHANGE_PAUSE") {
+      paused_.store(true);
+      invalidate_speed_adaptive_anchors_if_active();
+      invalidate_uniform_anchors_if_active();
+      RCLCPP_INFO(get_logger(), "uart_node收到MATERIAL_CHANGE_PAUSE命令，暂停自动挤出转发");
     } else if (cmd == "RESUME") {
       invalidate_speed_adaptive_anchors_if_active();
       invalidate_uniform_anchors_if_active();
