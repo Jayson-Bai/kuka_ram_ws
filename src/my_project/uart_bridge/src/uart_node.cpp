@@ -72,6 +72,18 @@ namespace {
 
 constexpr uint32_t kSyntheticPauseEventSeqBase = 0xF0000000u;
 
+bool is_tool_change_event(const std::string & event_type)
+{
+  return event_type == "tool_change_cf" || event_type == "tool_change_resin";
+}
+
+bool are_both_tools_idle(int32_t current_tool)
+{
+  // current_tool == 1 为碳纤维使用中，current_tool == 2 为树脂使用中；
+  // 其他值（例如 0）表示两个喷头当前读取到的使用状态均为空闲。
+  return current_tool != 1 && current_tool != 2;
+}
+
 std::string make_producer_epoch()
 {
   std::random_device rd;
@@ -100,6 +112,7 @@ private:
   rclcpp::Publisher<PrintHeadStatus>::SharedPtr ready_pub_;
   rclcpp::Publisher<UartObservation>::SharedPtr observation_pub_;
   rclcpp::Publisher<UartTelemetryUi>::SharedPtr telemetry_ui_pub_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr system_cmd_pub_;
 
   mutable std::mutex event_mutex_;
   std::optional<PlannedEvent> current_event_;
@@ -135,6 +148,7 @@ private:
   uart_bridge::ResinExtrusionScaler resin_scaler_;
   std::atomic<double> extrude_scale_{1.0};
   std::atomic<bool> paused_{false};
+  std::atomic<bool> tool_head_fault_active_{false};
   std::atomic<bool> aborted_{false};
 
   uart_bridge::UniformFeedforwardConfig uniform_cfg_{};
@@ -364,6 +378,8 @@ public:
       "/uart/observation", rclcpp::QoS(512).reliable());
     telemetry_ui_pub_ = create_publisher<UartTelemetryUi>(
       "/uart/telemetry_ui", rclcpp::QoS(1).keep_last(1).best_effort());
+    system_cmd_pub_ = create_publisher<std_msgs::msg::String>(
+      "/system/command", rclcpp::QoS(10).reliable());
     ready_pub_ = create_publisher<PrintHeadStatus>("/printhead/status", ready_qos);
     publish_ready_state("startup");
     open_serial();
@@ -436,6 +452,50 @@ private:
     ready_pub_->publish(st);
   }
 
+  int32_t cached_current_tool()
+  {
+    std::lock_guard<std::mutex> lk(status_cache_mutex_);
+    return status_.current_tool;
+  }
+
+  void publish_system_command(const std::string & cmd)
+  {
+    if (!system_cmd_pub_) {
+      return;
+    }
+    std_msgs::msg::String msg;
+    msg.data = cmd;
+    system_cmd_pub_->publish(msg);
+  }
+
+  void block_tool_change_for_idle_fault(const PlannedEvent & ev, int32_t current_tool)
+  {
+    {
+      std::lock_guard<std::mutex> lk(event_mutex_);
+      current_event_.reset();
+      current_event_ack_received_ = false;
+      current_event_done_received_ = false;
+      current_event_wire_id_ = 0;
+    }
+    tool_head_fault_active_.store(true);
+    paused_.store(true);
+    invalidate_speed_adaptive_anchors_if_active();
+    invalidate_uniform_anchors_if_active();
+    set_ready_state(false, ev.trigger_seq, ev.event_type);
+    std::string ev_info = "event_blocked:tool_head_fault event=" + ev.event_type;
+    if (!ev.payload.empty()) {
+      ev_info += " payload=" + ev.payload;
+    }
+    ev_info += " current_tool=" + std::to_string(current_tool);
+    publish_ready_state(ev_info);
+    publish_system_command("TOOL_HEAD_FAULT_PAUSE");
+    RCLCPP_ERROR(
+      get_logger(),
+      "检测到两个喷头当前使用状态均为空闲 (current_tool=%d)，"
+      "取消下发换头任务 %s (seq=%u, payload=%s)，触发原位置保活暂停",
+      current_tool, ev.event_type.c_str(), ev.trigger_seq, ev.payload.c_str());
+  }
+
   void on_triggered_event(const PlannedEvent & ev)
   {
     if (ev.event_type == "pause_material_change") {
@@ -451,6 +511,13 @@ private:
         ev.trigger_seq, ev.payload.c_str());
       publish_ready_state(ev_info);
       return;
+    }
+    if (is_tool_change_event(ev.event_type)) {
+      const int32_t current_tool = cached_current_tool();
+      if (are_both_tools_idle(current_tool)) {
+        block_tool_change_for_idle_fault(ev, current_tool);
+        return;
+      }
     }
     const uint32_t wire_request_id =
       next_wire_request_id_.fetch_add(1, std::memory_order_relaxed);
@@ -507,6 +574,9 @@ private:
         current_event_done_received_ = false;
         current_event_wire_id_ = wire_request_id;
       }
+    }
+    if (is_tool_change_event(ev.event_type)) {
+      tool_head_fault_active_.store(false);
     }
     if (ev.event_type == "heat_cf" || ev.event_type == "heat_resin") {
       try {
@@ -583,7 +653,9 @@ private:
 
   void on_heartbeat(const RsiHeartBeat & hb)
   {
-    if (paused_.load() || aborted_.load() || has_pending_event()) {
+    if (paused_.load() || aborted_.load() || has_pending_event() ||
+      tool_head_fault_active_.load())
+    {
       invalidate_speed_adaptive_anchors_if_active();
       invalidate_uniform_anchors_if_active();
       return;
@@ -880,6 +952,7 @@ private:
         cut_done_received_ = false;
         cut_done_wire_id_ = 0;
       }
+      tool_head_fault_active_.store(false);
       reset_extrude_forward_state();
       RCLCPP_INFO(get_logger(), "测试模式RESET：复位UART事件ACK/DONE临时状态");
     }
@@ -897,12 +970,19 @@ private:
       invalidate_speed_adaptive_anchors_if_active();
       invalidate_uniform_anchors_if_active();
       RCLCPP_INFO(get_logger(), "uart_node收到MATERIAL_CHANGE_PAUSE命令，暂停自动挤出转发");
+    } else if (cmd == "TOOL_HEAD_FAULT_PAUSE") {
+      tool_head_fault_active_.store(true);
+      paused_.store(true);
+      invalidate_speed_adaptive_anchors_if_active();
+      invalidate_uniform_anchors_if_active();
+      RCLCPP_WARN(get_logger(), "uart_node收到TOOL_HEAD_FAULT_PAUSE命令，暂停自动挤出转发");
     } else if (cmd == "RESUME") {
       invalidate_speed_adaptive_anchors_if_active();
       invalidate_uniform_anchors_if_active();
       paused_.store(false);
       RCLCPP_INFO(get_logger(), "uart_node收到RESUME命令，恢复挤出转发");
     } else if (cmd == "ABORT") {
+      tool_head_fault_active_.store(false);
       aborted_.store(true);
       paused_.store(true);
       invalidate_speed_adaptive_anchors_if_active();

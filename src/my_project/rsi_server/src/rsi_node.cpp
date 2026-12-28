@@ -83,7 +83,8 @@ private:
   enum class State {
     RUN, WAIT, PAUSE, PAUSE_ARMED, PAUSE_SETTLE,
     PAUSE_RESIN_LIFT_RETRACT, PAUSE_RESIN_PRIME, PAUSE_FIBER_CUT,
-    PAUSE_HOLD, PAUSE_MATERIAL_CHANGE, PAUSE_RETURN, PAUSE_EXTRUDE_REALIGN, ABORT};
+    PAUSE_HOLD, PAUSE_MATERIAL_CHANGE, PAUSE_RETURN, PAUSE_EXTRUDE_REALIGN, ABORT,
+    PAUSE_TOOL_HEAD_FAULT};
 
   //订阅
   rclcpp::Subscription<TrajectoryPoint>::SharedPtr traj_sub_; //轨迹点
@@ -131,6 +132,7 @@ private:
   std::optional<PlannedEvent> current_wait_;//当前事件
   std::atomic<bool> pause_request_active_{false};
   std::atomic<bool> pause_anchor_pending_{false};
+  std::atomic<bool> tool_head_fault_resume_pending_{false};
   TrajectoryPoint pause_anchor_;
   bool pause_anchor_valid_{false};
   int pause_settle_remaining_{0};
@@ -656,6 +658,23 @@ private:
       } else if (current_state == State::PAUSE_HOLD) {
       } else if (current_state == State::PAUSE_MATERIAL_CHANGE) {
         // 换料暂停：已在安全停靠点悬停，持续重发 last_sent_ 保活 KUKA，等待操作员 RESUME
+      } else if (current_state == State::PAUSE_TOOL_HEAD_FAULT) {
+        // 喷头异常暂停：在原位置持续重发 last_sent_ 保活 KUKA，等待人工处理后点击 RESUME
+        if (tool_head_fault_resume_pending_.exchange(false)) {
+          if (current_wait_) {
+            triggered_event_pub_->publish(*current_wait_);
+            last_event_seq_triggered_ = current_wait_->trigger_seq;
+            state_.store(State::WAIT);
+            RCLCPP_INFO(
+              get_logger(),
+              "RSI恢复喷头异常暂停，重新下发换头事件 %s (seq=%u, payload=%s)",
+              current_wait_->event_type.c_str(),
+              current_wait_->trigger_seq,
+              current_wait_->payload.c_str());
+          } else {
+            state_.store(pre_pause_state_.load());
+          }
+        }
       } else if (current_state == State::PAUSE_RETURN) {
         to_send = *last_sent_;
         if (pause_anchor_valid_ &&
@@ -1043,6 +1062,7 @@ private:
       current_wait_.reset();
       clear_pause_extrude_offset();
       material_change_payload_.clear();
+      tool_head_fault_resume_pending_.store(false);
       next_seq_ = 0;
       resync_sent_ = false;
       last_event_seq_triggered_.reset();
@@ -1247,6 +1267,7 @@ private:
         cur == State::PAUSE_SETTLE || cur == State::PAUSE_RESIN_LIFT_RETRACT ||
         cur == State::PAUSE_RESIN_PRIME || cur == State::PAUSE_FIBER_CUT ||
         cur == State::PAUSE_HOLD || cur == State::PAUSE_MATERIAL_CHANGE ||
+        cur == State::PAUSE_TOOL_HEAD_FAULT ||
         cur == State::PAUSE_RETURN || cur == State::PAUSE_EXTRUDE_REALIGN) {
         return;
       }
@@ -1259,18 +1280,38 @@ private:
       RCLCPP_INFO(get_logger(), "RSI收到REQUEST_PAUSE，当前周期后锁定实际发送帧");
     } else if (cmd == "PAUSE") {
       State cur = state_.load();
-      if (cur == State::PAUSE || cur == State::PAUSE_MATERIAL_CHANGE || cur == State::ABORT) {
+      if (cur == State::PAUSE || cur == State::PAUSE_MATERIAL_CHANGE ||
+        cur == State::PAUSE_TOOL_HEAD_FAULT || cur == State::ABORT) {
         return;
       }
       pre_pause_state_.store(cur);
       state_.store(State::PAUSE);
       RCLCPP_INFO(get_logger(), "RSI收到PAUSE命令，冻结轨迹推进");
+    } else if (cmd == "TOOL_HEAD_FAULT_PAUSE") {
+      State cur = state_.load();
+      if (cur == State::ABORT || cur == State::PAUSE_TOOL_HEAD_FAULT) {
+        return;
+      }
+      tool_head_fault_resume_pending_.store(false);
+      pre_pause_state_.store(cur);
+      state_.store(State::PAUSE_TOOL_HEAD_FAULT);
+      RCLCPP_ERROR(
+        get_logger(),
+        "RSI收到TOOL_HEAD_FAULT_PAUSE命令，在原位置保活暂停，等待人工处理后点击RESUME");
     } else if (cmd == "RESUME") {
       State cur = state_.load();
       if (cur == State::PAUSE_MATERIAL_CHANGE) {
         material_change_payload_.clear();
         state_.store(State::RUN);
         RCLCPP_INFO(get_logger(), "RSI收到RESUME命令，结束换料暂停并继续执行后续阶段");
+        return;
+      } else if (cur == State::PAUSE_TOOL_HEAD_FAULT) {
+        pause_request_active_.store(false);
+        pause_anchor_pending_.store(false);
+        tool_head_fault_resume_pending_.store(true);
+        RCLCPP_INFO(
+          get_logger(),
+          "RSI收到RESUME命令，准备退出喷头异常暂停并重新下发换头任务");
         return;
       } else if (cur == State::PAUSE_HOLD && pause_anchor_valid_) {
         begin_pause_return();
@@ -1286,6 +1327,7 @@ private:
       if (state_.load() == State::ABORT) {
         return;                                   // 已在终止流程
       }
+      tool_head_fault_resume_pending_.store(false);
       int frames = static_cast<int>(abort_lift_mm_ / abort_step_mm_);
       abort_lift_remaining_.store(frames);
       state_.store(State::ABORT);

@@ -75,6 +75,10 @@ public:
           system_command_ = "PAUSE_READY";
         } else if (msg->data == "MATERIAL_CHANGE_PAUSE") {
           system_command_ = "MATERIAL_CHANGE_PAUSE";
+        } else if (msg->data == "TOOL_HEAD_FAULT_PAUSE") {
+          if (system_command_ != "ABORTING" && system_command_ != "ABORTED") {
+            system_command_ = "TOOL_HEAD_FAULT_PAUSE";
+          }
         } else if (msg->data == "PAUSE") {
           system_command_ = "PAUSED";
         } else if (msg->data == "RESUME") {
@@ -166,9 +170,9 @@ public:
           std::to_string(msg->trigger_seq) + ":" + msg->event_type;
           if (event_key != last_counted_tool_change_key_) {
             ++triggered_tool_change_count_;
-            last_tool_change_start_ = last_triggered_stamp_;
             last_counted_tool_change_key_ = event_key;
           }
+          last_tool_change_start_ = last_triggered_stamp_;
         }
         auto same_event = [&msg](const PlannedEvent & ev) {
           return ev.trigger_seq == msg->trigger_seq &&
@@ -382,9 +386,13 @@ private:
 
     update_print_time_status(out, now_t);
 
-    // 警告/错误占位（后续可接入）
+    // 警告/错误状态
     out.last_warn = "";
-    out.last_error = "";
+    if (out.state == "TOOL_HEAD_FAULT_PAUSE") {
+      out.last_error = "喷头异常：换头前检测到两个喷头均处于空闲状态，已取消下发并在原位置保活暂停";
+    } else {
+      out.last_error = "";
+    }
 
     ui_pub_->publish(out);
   }

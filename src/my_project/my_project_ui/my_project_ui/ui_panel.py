@@ -2071,6 +2071,16 @@ class _UiStatusWidget(QtWidgets.QWidget):
         self._material_change_banner.setVisible(False)
         control_layout.addWidget(self._material_change_banner)
 
+        self._tool_head_fault_banner = QtWidgets.QLabel("")
+        self._tool_head_fault_banner.setObjectName("toolHeadFaultBanner")
+        self._tool_head_fault_banner.setWordWrap(True)
+        self._tool_head_fault_banner.setStyleSheet(
+            "background: #fef2f2; color: #991b1b; border: 1px solid #ef4444; "
+            "border-radius: 6px; padding: 8px 10px; font-weight: 600;"
+        )
+        self._tool_head_fault_banner.setVisible(False)
+        control_layout.addWidget(self._tool_head_fault_banner)
+
         latency_box = QtWidgets.QGroupBox("延迟匹配")
         latency_box.setObjectName("groupLatency")
         latency_box.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Maximum)
@@ -4247,7 +4257,10 @@ class _UiStatusWidget(QtWidgets.QWidget):
         self._update_print_progress(msg)
         state_str = msg.state or "-"
         state_color = self._STATE_COLORS.get(state_str, "#a0a0a0")
-        self._set_value("System State", state_str, state_color)
+        state_display = (
+            "喷头异常" if state_str == "TOOL_HEAD_FAULT_PAUSE" else state_str
+        )
+        self._set_value("System State", state_display, state_color)
         self._update_control_buttons(msg.state or "")
         if hasattr(self, "_material_change_banner"):
             if state_str == "MATERIAL_CHANGE_PAUSE":
@@ -4261,25 +4274,57 @@ class _UiStatusWidget(QtWidgets.QWidget):
                 self._material_change_banner.setVisible(True)
             else:
                 self._material_change_banner.setVisible(False)
+        if hasattr(self, "_tool_head_fault_banner"):
+            if state_str == "TOOL_HEAD_FAULT_PAUSE":
+                target_name = ""
+                if msg.current_event_valid:
+                    ev_type = (msg.current_event.event_type or "").strip()
+                    if ev_type == "tool_change_cf":
+                        target_name = "碳纤维"
+                    elif ev_type == "tool_change_resin":
+                        target_name = "树脂"
+                target_desc = f"（目标：{target_name}）" if target_name else ""
+                self._tool_head_fault_banner.setText(
+                    f"喷头异常：换头前检测到碳纤维与树脂喷头均处于空闲状态，"
+                    f"已取消下发换头任务{target_desc}并在原位置保活暂停。"
+                    f"请检查并恢复喷头状态后点击【继续】重新下发换头任务。"
+                )
+                self._tool_head_fault_banner.setVisible(True)
+            else:
+                self._tool_head_fault_banner.setVisible(False)
 
         previous_tool_id = self._current_tool_id
         if msg.printhead_status_valid:
             ps = msg.printhead_status
             self._current_tool_id = int(ps.current_tool)
             self._print_test_printhead_status = ps
-            self._current_tool_value.setText(self._format_tool(ps.current_tool))
+            both_tools_idle = int(ps.current_tool) not in (1, 2)
+            tool_fault_idle = (
+                state_str == "TOOL_HEAD_FAULT_PAUSE" and both_tools_idle
+            )
+            if tool_fault_idle:
+                self._current_tool_value.setText("喷头异常")
+                self._current_tool_value.setStyleSheet("color: #b42318;")
+            else:
+                self._current_tool_value.setText(self._format_tool(ps.current_tool))
+                self._current_tool_value.setStyleSheet("")
 
             using_color = "#1b6e3c"
+            fault_color = "#b42318"
             cf_state = "使用中" if ps.current_tool == 1 else "空闲"
             resin_state = "使用中" if ps.current_tool == 2 else "空闲"
             self._set_value(
                 "Carbon Fiber State",
-                cf_state,
-                using_color if cf_state == "使用中" else "#2b2b2b")
+                "空闲（异常）" if tool_fault_idle else cf_state,
+                fault_color if tool_fault_idle else (
+                    using_color if cf_state == "使用中" else "#2b2b2b"
+                ))
             self._set_value(
                 "Resin State",
-                resin_state,
-                using_color if resin_state == "使用中" else "#2b2b2b")
+                "空闲（异常）" if tool_fault_idle else resin_state,
+                fault_color if tool_fault_idle else (
+                    using_color if resin_state == "使用中" else "#2b2b2b"
+                ))
 
             cf_fan_color = "#1b6e3c" if ps.fan_ok_cf else "#b42318"
             self._set_value("Carbon Fiber Fan OK", "开" if ps.fan_ok_cf else "关", cf_fan_color)
@@ -4348,7 +4393,12 @@ class _UiStatusWidget(QtWidgets.QWidget):
             ]
             for key in missing_keys:
                 self._set_value(key, "-", "#b42318")
-            self._current_tool_value.setText("-")
+            if state_str == "TOOL_HEAD_FAULT_PAUSE":
+                self._current_tool_value.setText("喷头异常")
+                self._current_tool_value.setStyleSheet("color: #b42318;")
+            else:
+                self._current_tool_value.setText("-")
+                self._current_tool_value.setStyleSheet("")
         if (
             previous_tool_id != self._current_tool_id
             and self._print_test_params is not None
@@ -6183,6 +6233,7 @@ class _UiStatusWidget(QtWidgets.QWidget):
         "PAUSE_REQUESTED": "#b15e00",
         "PAUSE_READY": "#1a73e8",
         "MATERIAL_CHANGE_PAUSE": "#d97706",
+        "TOOL_HEAD_FAULT_PAUSE": "#b42318",
         "PAUSED": "#1a73e8",
         "ABORTING": "#b42318",
         "ABORTED": "#b42318",
@@ -6193,7 +6244,12 @@ class _UiStatusWidget(QtWidgets.QWidget):
             self._btn_pause.setEnabled(False)
             self._btn_resume.setEnabled(False)
             self._btn_stop.setEnabled(True)
-        elif state in ("PAUSE_READY", "MATERIAL_CHANGE_PAUSE", "PAUSED"):
+        elif state in (
+            "PAUSE_READY",
+            "MATERIAL_CHANGE_PAUSE",
+            "TOOL_HEAD_FAULT_PAUSE",
+            "PAUSED",
+        ):
             self._btn_pause.setEnabled(False)
             self._btn_resume.setEnabled(True)
             self._btn_stop.setEnabled(True)
