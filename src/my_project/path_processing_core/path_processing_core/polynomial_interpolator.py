@@ -8,7 +8,7 @@
 """
 
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import List, Optional, Tuple
 import bisect
 import math
 import time
@@ -328,6 +328,58 @@ def _interpolate_mapped_value(
     return float(values[index]) + (float(values[index + 1]) - float(values[index])) * ratio
 
 
+def _validate_polyline_e_profile(
+    curve: GlobalCurveCommand,
+    point_count: int,
+) -> Optional[List[float]]:
+    profile = getattr(curve, "e_profile", None)
+    if profile is None:
+        return None
+    values = [float(value) for value in profile]
+    if len(values) != point_count:
+        raise ValueError(
+            "polyline E profile must contain one absolute E value per control point"
+        )
+    if not all(math.isfinite(value) for value in values):
+        raise ValueError("polyline E profile must contain only finite values")
+    if any(right < left - 1e-6 for left, right in zip(values, values[1:])):
+        raise ValueError("polyline E profile must be non-decreasing")
+    start_e = float(curve.e_val - curve.delta_e)
+    if abs(values[0] - start_e) > 1e-5 or abs(values[-1] - float(curve.e_val)) > 1e-5:
+        raise ValueError("polyline E profile endpoints must match curve E state")
+    return values
+
+
+def _build_arc_e_profile_from_curve(
+    curve: GlobalCurveCommand,
+) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Build normalized arc-length -> cumulative E lookup when moves carry varying E."""
+    orig = getattr(curve, "original_moves", None)
+    if not orig or len(orig) < 2:
+        return None
+    seg_lens = []
+    e_vals = [float(orig[0].e_val - orig[0].delta_e)]
+    for mv in orig:
+        dx = mv.pos.x - mv.start_pos.x
+        dy = mv.pos.y - mv.start_pos.y
+        dz = mv.pos.z - mv.start_pos.z
+        seg_lens.append(math.sqrt(dx * dx + dy * dy + dz * dz))
+        e_vals.append(float(mv.e_val))
+    total_len = sum(seg_lens)
+    if total_len <= 1e-9:
+        return None
+    s_knots = np.empty(len(e_vals), dtype=np.float64)
+    s_knots[0] = 0.0
+    s_knots[1:] = np.cumsum(np.asarray(seg_lens, dtype=np.float64)) / total_len
+    s_knots[-1] = 1.0
+    e_knots = np.asarray(e_vals, dtype=np.float64)
+    # Check whether E/mm varies materially; if uniform, keep fast uniform path.
+    linear_e = e_knots[0] + (e_knots[-1] - e_knots[0]) * s_knots
+    if float(np.max(np.abs(e_knots - linear_e))) <= 1e-7:
+        return None
+    return s_knots, e_knots
+
+
 def _prepare_polyline_corner_compensation(
     points: List[Position],
     seg_lengths: List[float],
@@ -339,6 +391,7 @@ def _prepare_polyline_corner_compensation(
     t_acc: float,
     t_dec: float,
     corner_config: FiberCornerCompensationConfig,
+    source_e_profile: Optional[List[float]] = None,
 ):
     """Build subdivided polyline grid, outer-arc compensated E, and look-ahead timing."""
     n_pts = len(points)
@@ -347,7 +400,10 @@ def _prepare_polyline_corner_compensation(
     cum_s[0] = 0.0
     if n_pts > 1:
         cum_s[1:] = np.cumsum(np.asarray(seg_lengths, dtype=np.float64))
-    base_e_vertices = start_e + float(delta_e) * (cum_s / float(total_length))
+    if source_e_profile is not None:
+        base_e_vertices = np.asarray(source_e_profile, dtype=np.float64)
+    else:
+        base_e_vertices = start_e + float(delta_e) * (cum_s / float(total_length))
 
     grid_xyz, grid_s, grid_base_e, grid_seg_idx, grid_local_t = (
         subdivide_polyline_for_corner_analysis(
@@ -569,7 +625,8 @@ def sample_global_curve_iter(
             return
 
         start_e = curve.e_val - curve.delta_e
-        e_profile = None
+        source_e_profile = _validate_polyline_e_profile(curve, len(points))
+        e_profile = source_e_profile
         if apply_corner_comp:
             assert corner_config is not None
             (
@@ -587,6 +644,7 @@ def sample_global_curve_iter(
                 t_acc=t_acc,
                 t_dec=t_dec,
                 corner_config=corner_config,
+                source_e_profile=source_e_profile,
             )
             total_timing_length = sum(timing_seg_lengths)
         else:
@@ -697,6 +755,7 @@ def sample_global_curve_iter(
         num_steps = int(math.ceil(total_time / dt))
         corrected_total_time = num_steps * dt
         start_e = curve.e_val - curve.delta_e
+        linear_arc_e = _build_arc_e_profile_from_curve(curve)
         current_e = start_e
         prev_s = 0.0
 
@@ -748,8 +807,13 @@ def sample_global_curve_iter(
 
             curr_s = s_norm_clamped * total_length
             delta_s = curr_s - prev_s
-            delta_e = curve.delta_e * (delta_s / total_length)
-            current_e += delta_e
+            if linear_arc_e is not None:
+                target_e = float(np.interp(s_norm_clamped, linear_arc_e[0], linear_arc_e[1]))
+                delta_e = max(0.0, target_e - current_e)
+                current_e += delta_e
+            else:
+                delta_e = curve.delta_e * (delta_s / total_length)
+                current_e += delta_e
             prev_s = curr_s
             feed_mm_s = delta_s / dt if dt > 0 else 0.0
             feed_mm_min = feed_mm_s * 60.0
@@ -808,6 +872,7 @@ def sample_global_curve_iter(
     fixed_b = curve.start_pos.b
     fixed_c = curve.start_pos.c
     start_e = curve.e_val - curve.delta_e
+    spline_arc_e = _build_arc_e_profile_from_curve(curve)
 
     comp_e_list = None
     if apply_corner_comp:
@@ -922,6 +987,11 @@ def sample_global_curve_iter(
                 delta_e = 0.0
                 target_e = current_e
             current_e = target_e
+        elif spline_arc_e is not None:
+            ratio_s = max(0.0, min(1.0, curr_s / total_length)) if total_length > 1e-12 else 1.0
+            target_e = float(np.interp(ratio_s, spline_arc_e[0], spline_arc_e[1]))
+            delta_e = max(0.0, target_e - current_e)
+            current_e += delta_e
         else:
             delta_e = curve.delta_e * (delta_s / total_length)
             current_e += delta_e

@@ -106,6 +106,8 @@ class GlobalCurveCommand(CurveCommand):
 
     constraints: List[Tuple[float, float]] = field(default_factory=list)
     original_moves: List[MoveCommand] = field(default_factory=list)
+    # Optional per-vertex cumulative E profile preserving piecewise dynamic E.
+    e_profile: Optional[List[float]] = None
 
 
 ParsedCommand = Union[MoveCommand, CurveCommand, GlobalCurveCommand,

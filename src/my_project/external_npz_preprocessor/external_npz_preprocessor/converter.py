@@ -32,9 +32,11 @@ _RESIN_GCODE_TOOL = 1
 _FIBER_GCODE_TOOL = 0
 _EPS = 1e-9
 _PRIMELINE_ORDER = -1000000
+_SUPPORTED_CORE_CAPABILITIES = frozenset({"piecewise_preserve_v1"})
 
 
 def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> ParsedCommandList:
+    _validate_required_core_capabilities(job)
     travel_feed_mm_s = float(params.travel_feed_mm_s)
     if not math.isfinite(travel_feed_mm_s) or travel_feed_mm_s <= 0.0:
         raise ValueError("travel_feed_mm_s must be finite and > 0")
@@ -158,6 +160,32 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
                 )
                 for row in material_path.points
             ]
+            if (
+                not is_primeline
+                and _requires_piecewise_source_e(job, material_path.material)
+                and material_path.extrusion is None
+            ):
+                raise ValueError(
+                    f"source NPZ requires piecewise_preserve_v1 E profile for "
+                    f"material={material_path.material}, layer={layer.index}, "
+                    f"path={material_path.order}, but layer_{layer.index:04d}_{material_path.material}_E is missing"
+                )
+            source_e_profile = (
+                None
+                if is_primeline
+                else _normalize_source_e_profile(
+                    material_path.extrusion,
+                    len(source_positions),
+                )
+            )
+            if source_e_profile is not None:
+                source_e_scale = _source_e_scale_factor(
+                    job,
+                    material_path.material,
+                    params,
+                )
+                if source_e_scale != 1.0:
+                    source_e_profile = source_e_profile * source_e_scale
             previous_pose = source_positions[-1]
 
             if not is_fiber:
@@ -182,12 +210,18 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
                 source_positions=source_positions,
                 e_start=current_e,
                 e_per_mm=e_per_mm,
+                source_e_profile=source_e_profile,
                 feedrate=feedrate,
                 line=line,
                 layer=layer.index,
                 subtype=subtype,
             )
-            curve = _validated_spline_or_polyline(print_moves, source_positions, params)
+            curve = _validated_spline_or_polyline(
+                print_moves,
+                source_positions,
+                params,
+                preserve_source_e=(source_e_profile is not None),
+            )
             if is_primeline:
                 curve.raw = "external_npz_primeline"
             curve.time_acc_s = _time_acc_s_for_material(
@@ -400,6 +434,208 @@ def _make_extrude_wait(
     )
 
 
+def _validate_required_core_capabilities(job: SourceJob) -> None:
+    """Fail-closed when a source NPZ declares offline-only Core capabilities."""
+    cp = job.meta.get("core_processing")
+    if not isinstance(cp, dict):
+        return
+
+    missing: list[str] = []
+    required = cp.get("required_core_capabilities")
+    if required is not None:
+        if not isinstance(required, (list, tuple)):
+            raise ValueError(
+                "core_processing.required_core_capabilities must be a list of capability names"
+            )
+        for item in required:
+            cap = str(item).strip()
+            if cap and cap not in _SUPPORTED_CORE_CAPABILITIES and cap not in missing:
+                missing.append(cap)
+
+    if (
+        str(cp.get("fiber_geometry_policy") or "").strip() == "preserve_polyline"
+        and "fiber_preserve_polyline" not in _SUPPORTED_CORE_CAPABILITIES
+        and "fiber_preserve_polyline" not in missing
+    ):
+        missing.append("fiber_preserve_polyline")
+
+    if missing:
+        workflow_hint = str(
+            cp.get("recommended_runtime_workflow")
+            or "offline_core_4ms_base_npz_then_upper_local_injector"
+        )
+        raise ValueError(
+            "源 NPZ 要求上位机未实现的高级 Core 轨迹处理能力，已拒绝直接二次转换："
+            f"missing_capabilities={missing}。"
+            "请直接使用离线端 kuka_slicer 导出的 4 ms base 运行 NPZ，在上位机仅执行 "
+            f"local_injector 参数注入（recommended_runtime_workflow={workflow_hint}）。"
+        )
+
+
+def _requires_piecewise_source_e(job: SourceJob, material: str) -> bool:
+    cp = job.meta.get("core_processing")
+    if not isinstance(cp, dict):
+        return False
+
+    global_mode = cp.get("source_e_profile_mode")
+    legacy_policy = cp.get("extrusion_policy")
+    if (
+        global_mode is not None
+        and legacy_policy is not None
+        and str(global_mode) != str(legacy_policy)
+    ):
+        raise ValueError(
+            "conflicting core_processing declarations: "
+            f"source_e_profile_mode={global_mode!r} vs extrusion_policy={legacy_policy!r}"
+        )
+
+    by_mat_mode = cp.get("source_e_profile_mode_by_material")
+    by_mat_policy = cp.get("extrusion_policy_by_material")
+    mat_mode = by_mat_mode.get(material) if isinstance(by_mat_mode, dict) else None
+    mat_policy = by_mat_policy.get(material) if isinstance(by_mat_policy, dict) else None
+    if (
+        mat_mode is not None
+        and mat_policy is not None
+        and str(mat_mode) != str(mat_policy)
+    ):
+        raise ValueError(
+            f"conflicting core_processing material declarations for {material}: "
+            f"{mat_mode!r} vs {mat_policy!r}"
+        )
+
+    effective_mat = mat_mode if mat_mode is not None else mat_policy
+    if effective_mat is not None:
+        return str(effective_mat) == "piecewise_preserve_v1"
+
+    effective_global = global_mode if global_mode is not None else legacy_policy
+    return str(effective_global) == "piecewise_preserve_v1"
+
+
+def _identify_e_breakpoint_indices(moves: list[MoveCommand]) -> set[int]:
+    """Return source vertex indices that bound zero-E regions or E/mm transitions."""
+    n_moves = len(moves)
+    if n_moves == 0:
+        return set()
+    pinned: set[int] = {0, n_moves}
+    for idx in range(1, n_moves):
+        prev_m = moves[idx - 1]
+        next_m = moves[idx]
+        d0 = _distance(prev_m.start_pos, prev_m.pos)
+        d1 = _distance(next_m.start_pos, next_m.pos)
+        de0 = float(prev_m.delta_e)
+        de1 = float(next_m.delta_e)
+        zero0 = abs(de0) <= 1e-12
+        zero1 = abs(de1) <= 1e-12
+        if zero0 != zero1:
+            pinned.add(idx)
+            continue
+        if (not zero0) and (not zero1) and d0 > _EPS and d1 > _EPS:
+            r0 = de0 / d0
+            r1 = de1 / d1
+            if abs(r1 - r0) > max(1e-4, 0.01 * max(abs(r0), abs(r1))):
+                pinned.add(idx)
+    return pinned
+
+
+def _normalize_source_e_profile(
+    source_e_profile: np.ndarray | None,
+    point_count: int,
+) -> np.ndarray | None:
+    if source_e_profile is None:
+        return None
+    profile = np.asarray(source_e_profile, dtype=np.float64)
+    if profile.ndim != 1 or profile.shape[0] != point_count:
+        raise ValueError("source E profile must contain one value per source path point")
+    if not np.isfinite(profile).all():
+        raise ValueError("source E profile must contain only finite values")
+    if profile.shape[0] > 1 and np.any(np.diff(profile) < -1e-6):
+        raise ValueError("source E profile must be cumulative and non-decreasing")
+    return (profile - profile[0]).astype(np.float64, copy=False)
+
+
+def _source_e_scale_factor(
+    job: SourceJob,
+    material: str,
+    params: ProcessParams,
+) -> float:
+    if material != "R":
+        return 1.0
+    if isinstance(job.meta.get("conformal_lattice_path_bridge"), dict):
+        return 1.0
+    if params.resin.e_per_mm_override is not None:
+        override = float(params.resin.e_per_mm_override)
+        if not math.isfinite(override) or override < 0.0:
+            raise ValueError("resin.e_per_mm_override must be finite and >= 0")
+        baseline = float(
+            2.0
+            * float(params.resin.layer_height_mm)
+            / (math.pi * (1.75 / 2.0) ** 2)
+        )
+        return override / baseline
+    scale = float(params.resin.extrusion_scale)
+    if not math.isfinite(scale) or scale < 0.0:
+        raise ValueError("resin.extrusion_scale must be finite and >= 0")
+    return scale
+
+
+def _resample_e_profile_along_positions(
+    source_positions: list[Position],
+    source_rel_e: np.ndarray,
+    candidate_positions: list[Position],
+) -> np.ndarray:
+    """Project resampled/smoothed vertices onto source arc length to preserve local E."""
+    if len(candidate_positions) <= 1 or len(source_positions) <= 1:
+        return np.zeros(len(candidate_positions), dtype=np.float64)
+    src_xyz = np.array([(p.x, p.y, p.z) for p in source_positions], dtype=np.float64)
+    seg_vecs = np.diff(src_xyz, axis=0)
+    seg_lens = np.linalg.norm(seg_vecs, axis=1)
+    src_arc = np.empty(len(src_xyz), dtype=np.float64)
+    src_arc[0] = 0.0
+    src_arc[1:] = np.cumsum(seg_lens)
+    total_src_len = float(src_arc[-1])
+    if total_src_len <= _EPS:
+        return np.linspace(0.0, float(source_rel_e[-1]), len(candidate_positions), dtype=np.float64)
+
+    cand_xyz = np.array([(p.x, p.y, p.z) for p in candidate_positions], dtype=np.float64)
+    cand_arc = np.empty(len(cand_xyz), dtype=np.float64)
+    cand_arc[0] = 0.0
+    cand_arc[-1] = total_src_len
+
+    # Monotonic nearest-segment projection onto the source polyline.
+    seg_idx = 0
+    n_segs = len(seg_lens)
+    for ci in range(1, len(cand_xyz) - 1):
+        pt = cand_xyz[ci]
+        best_d2 = float("inf")
+        best_s = cand_arc[ci - 1]
+        best_seg = seg_idx
+        for si in range(seg_idx, n_segs):
+            v = seg_vecs[si]
+            l2 = float(np.dot(v, v))
+            if l2 <= 1e-18:
+                t = 0.0
+            else:
+                t = max(0.0, min(1.0, float(np.dot(pt - src_xyz[si], v)) / l2))
+            proj = src_xyz[si] + t * v
+            d2 = float(np.sum((pt - proj) ** 2))
+            s_val = float(src_arc[si]) + t * float(seg_lens[si])
+            if s_val < cand_arc[ci - 1] - 1e-9:
+                continue
+            if d2 < best_d2 - 1e-18:
+                best_d2 = d2
+                best_s = s_val
+                best_seg = si
+            elif si > best_seg + 8 and d2 > best_d2 * 4.0 + 1.0:
+                break
+        cand_arc[ci] = max(cand_arc[ci - 1], min(total_src_len, best_s))
+        seg_idx = best_seg
+
+    resampled = np.interp(cand_arc, src_arc, source_rel_e)
+    resampled[0] = 0.0
+    resampled[-1] = float(source_rel_e[-1])
+    return np.maximum.accumulate(resampled)
+
+
 def _print_moves_from_positions(
     *,
     source_positions: list[Position],
@@ -409,13 +645,24 @@ def _print_moves_from_positions(
     line: int,
     layer: int,
     subtype: str,
+    source_e_profile: np.ndarray | None = None,
 ) -> tuple[list[MoveCommand], float]:
+    if source_e_profile is not None:
+        source_e_profile = _normalize_source_e_profile(
+            source_e_profile,
+            len(source_positions),
+        )
     moves: list[MoveCommand] = []
     current_e = e_start
     previous = source_positions[0]
     for offset, next_pos in enumerate(source_positions[1:]):
-        delta_e = _distance(previous, next_pos) * e_per_mm
-        current_e += delta_e
+        if source_e_profile is None:
+            delta_e = _distance(previous, next_pos) * e_per_mm
+            current_e += delta_e
+        else:
+            target_e = e_start + float(source_e_profile[offset + 1])
+            delta_e = target_e - current_e
+            current_e = target_e
         moves.append(
             MoveCommand(
                 type="PRINT",
@@ -439,6 +686,8 @@ def _validated_spline_or_polyline(
     moves: list[MoveCommand],
     source_positions: list[Position],
     params: ProcessParams,
+    *,
+    preserve_source_e: bool = False,
 ) -> GlobalCurveCommand:
     if not moves:
         return GlobalCurveCommand(
@@ -454,7 +703,12 @@ def _validated_spline_or_polyline(
             original_moves=[],
         )
 
-    smoothed_positions = _prepare_external_smoothing_positions(source_positions, params)
+    pinned_indices = _identify_e_breakpoint_indices(moves) if preserve_source_e else None
+    smoothed_positions = _prepare_external_smoothing_positions(
+        source_positions,
+        params,
+        pinned_indices=pinned_indices,
+    )
     raw = (
         "external_npz_smoothed_polyline"
         if _positions_changed(source_positions, smoothed_positions)
@@ -466,7 +720,11 @@ def _validated_spline_or_polyline(
     )
     angle_threshold = max(0.0, float(params.corner_angle_deg))
     if candidate_max_angle > angle_threshold:
-        repaired_positions = _rdp_fillet_positions(source_positions, params)
+        repaired_positions = _rdp_fillet_positions(
+            source_positions,
+            params,
+            pinned_indices=pinned_indices,
+        )
         if _positions_changed(source_positions, repaired_positions):
             repaired_max_angle = _sampled_polyline_max_turn_angle_deg(
                 repaired_positions, moves, params
@@ -476,18 +734,39 @@ def _validated_spline_or_polyline(
                 raw = "external_npz_curvature_smoothed_polyline"
 
     if not _positions_changed(source_positions, candidate_positions):
-        return _make_polyline_curve(moves, raw="external_npz_polyline")
+        return _make_polyline_curve(
+            moves,
+            raw="external_npz_polyline",
+            preserve_e_profile=preserve_source_e,
+        )
 
+    e_start = moves[0].e_val - moves[0].delta_e
+    resampled_e = None
+    if preserve_source_e:
+        src_rel_e = np.array(
+            [0.0] + [m.e_val - e_start for m in moves],
+            dtype=np.float64,
+        )
+        resampled_e = _resample_e_profile_along_positions(
+            source_positions,
+            src_rel_e,
+            candidate_positions,
+        )
     smoothed_moves, _ = _print_moves_from_positions(
         source_positions=candidate_positions,
-        e_start=moves[0].e_val - moves[0].delta_e,
+        e_start=e_start,
         e_per_mm=_e_per_mm_from_moves(moves),
+        source_e_profile=resampled_e,
         feedrate=moves[0].feedrate,
         line=moves[0].line,
         layer=moves[0].layer,
         subtype=moves[0].subtype,
     )
-    return _make_polyline_curve(smoothed_moves, raw=raw)
+    return _make_polyline_curve(
+        smoothed_moves,
+        raw=raw,
+        preserve_e_profile=preserve_source_e,
+    )
 
 
 def _sampled_polyline_max_turn_angle_deg(
@@ -521,11 +800,17 @@ def _sampled_polyline_max_turn_angle_deg(
 def _rdp_fillet_positions(
     positions: list[Position],
     params: ProcessParams,
+    *,
+    pinned_indices: set[int] | None = None,
 ) -> list[Position]:
     if len(positions) < 3:
         return positions
     epsilon = max(0.03, min(0.2, float(params.corner_retreat_max_mm) * 0.375))
-    simplified = _rdp_simplify_positions(positions, epsilon)
+    simplified = _rdp_simplify_positions(
+        positions,
+        epsilon,
+        pinned_indices=pinned_indices,
+    )
     if len(simplified) < 3:
         return positions
     return _blend_sharp_corners(
@@ -537,9 +822,36 @@ def _rdp_fillet_positions(
     )
 
 
-def _rdp_simplify_positions(points: list[Position], epsilon: float) -> list[Position]:
+def _rdp_simplify_positions(
+    points: list[Position],
+    epsilon: float,
+    *,
+    pinned_indices: set[int] | None = None,
+    _offset: int = 0,
+) -> list[Position]:
     if len(points) <= 2 or epsilon <= _EPS:
         return points
+    if pinned_indices:
+        interior_pinned = [
+            idx
+            for idx in range(1, len(points) - 1)
+            if (_offset + idx) in pinned_indices
+        ]
+        if interior_pinned:
+            split_index = interior_pinned[len(interior_pinned) // 2]
+            left = _rdp_simplify_positions(
+                points[: split_index + 1],
+                epsilon,
+                pinned_indices=pinned_indices,
+                _offset=_offset,
+            )
+            right = _rdp_simplify_positions(
+                points[split_index:],
+                epsilon,
+                pinned_indices=pinned_indices,
+                _offset=_offset + split_index,
+            )
+            return left[:-1] + right
     max_distance = -1.0
     split_index = -1
     for index, point in enumerate(points[1:-1], start=1):
@@ -548,8 +860,18 @@ def _rdp_simplify_positions(points: list[Position], epsilon: float) -> list[Posi
             max_distance = distance
             split_index = index
     if max_distance > epsilon and split_index > 0:
-        left = _rdp_simplify_positions(points[: split_index + 1], epsilon)
-        right = _rdp_simplify_positions(points[split_index:], epsilon)
+        left = _rdp_simplify_positions(
+            points[: split_index + 1],
+            epsilon,
+            pinned_indices=pinned_indices,
+            _offset=_offset,
+        )
+        right = _rdp_simplify_positions(
+            points[split_index:],
+            epsilon,
+            pinned_indices=pinned_indices,
+            _offset=_offset + split_index,
+        )
         return left[:-1] + right
     return [points[0], points[-1]]
 
@@ -587,9 +909,20 @@ def _fit_validated_spline(
     return curve
 
 
-def _make_polyline_curve(moves: list[MoveCommand], raw: str) -> GlobalCurveCommand:
+def _make_polyline_curve(
+    moves: list[MoveCommand],
+    raw: str,
+    *,
+    preserve_e_profile: bool = False,
+) -> GlobalCurveCommand:
     first = moves[0]
     last = moves[-1]
+    start_e = first.e_val - first.delta_e
+    e_profile = (
+        [float(start_e)] + [float(move.e_val) for move in moves]
+        if preserve_e_profile
+        else None
+    )
     return GlobalCurveCommand(
         type="PRINT",
         cmd="POLYLINE",
@@ -601,6 +934,7 @@ def _make_polyline_curve(moves: list[MoveCommand], raw: str) -> GlobalCurveComma
         line=first.line,
         raw=raw,
         original_moves=list(moves),
+        e_profile=e_profile,
     )
 
 
@@ -640,6 +974,8 @@ def _curve_max_turn_angle_deg(
 def _prepare_external_smoothing_positions(
     positions: list[Position],
     params: ProcessParams,
+    *,
+    pinned_indices: set[int] | None = None,
 ) -> list[Position]:
     if len(positions) < 3:
         return positions
@@ -650,7 +986,9 @@ def _prepare_external_smoothing_positions(
     ) < angle_threshold:
         return positions
     merged = _merge_short_source_segments(
-        positions, min_distance=merge_distance
+        positions,
+        min_distance=merge_distance,
+        pinned_indices=pinned_indices,
     )
     if len(merged) < 3:
         return merged
@@ -667,12 +1005,14 @@ def _merge_short_source_segments(
     positions: list[Position],
     *,
     min_distance: float,
+    pinned_indices: set[int] | None = None,
 ) -> list[Position]:
     if len(positions) <= 2 or min_distance <= _EPS:
         return positions
+    pinned = pinned_indices or set()
     merged = [positions[0]]
-    for point in positions[1:-1]:
-        if _distance(merged[-1], point) >= min_distance:
+    for idx, point in enumerate(positions[1:-1], start=1):
+        if idx in pinned or _distance(merged[-1], point) >= min_distance:
             merged.append(point)
     if _distance(merged[-1], positions[-1]) > _EPS or len(merged) == 1:
         merged.append(positions[-1])

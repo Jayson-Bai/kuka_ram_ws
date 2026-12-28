@@ -19,6 +19,8 @@ class MaterialPath:
     material: str
     order: int
     points: np.ndarray
+    # Optional cumulative source E value per XYZ point (from layer_xxxx_{R|F}_E).
+    extrusion: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -56,7 +58,15 @@ def load_source_npz(path: str | Path, default_abc: tuple[float, float, float] = 
                 continue
             layer_index = int(match.group(1))
             material = match.group(2)
-            paths = _read_material_paths(npz[key], material, layer_index, default_abc)
+            extrusion_key = f"{key}_E"
+            raw_extrusion = npz[extrusion_key] if extrusion_key in npz.files else None
+            paths = _read_material_paths(
+                npz[key],
+                material,
+                layer_index,
+                default_abc,
+                raw_extrusion=raw_extrusion,
+            )
             bucket = layer_map.setdefault(layer_index, {"R": [], "F": []})
             bucket[material].extend(paths)
 
@@ -92,12 +102,82 @@ def _read_material_paths(
     material: str,
     layer_index: int,
     default_abc: tuple[float, float, float],
+    *,
+    raw_extrusion=None,
 ) -> list[MaterialPath]:
     paths: list[MaterialPath] = []
-    for order, raw_path in enumerate(_iter_raw_paths(raw_paths)):
+    records = (
+        _iter_raw_path_pairs(raw_paths, raw_extrusion)
+        if raw_extrusion is not None
+        else ((raw_path, None) for raw_path in _iter_raw_paths(raw_paths))
+    )
+    for order, (raw_path, raw_e) in enumerate(records):
         points = _normalize_points(raw_path, default_abc)
-        paths.append(MaterialPath(material=material, order=order, points=points))
+        extrusion = _normalize_extrusion(raw_e, points.shape[0])
+        paths.append(
+            MaterialPath(
+                material=material,
+                order=order,
+                points=points,
+                extrusion=extrusion,
+            )
+        )
     return paths
+
+
+def _iter_raw_path_pairs(raw_paths, raw_extrusion):
+    """Yield each path paired with its unpadded cumulative E array."""
+    paths = np.asarray(raw_paths)
+    extrusion = np.asarray(raw_extrusion)
+    if paths.dtype == object:
+        if extrusion.dtype != object or len(paths) != len(extrusion):
+            raise ValueError("legacy object paths and E arrays must have matching path counts")
+        for raw_path, raw_e in zip(paths, extrusion):
+            path = np.asarray(raw_path)
+            e_values = np.asarray(raw_e)
+            if path.ndim != 2 or e_values.ndim != 1 or path.shape[0] != e_values.shape[0]:
+                raise ValueError("legacy object path and E arrays must have aligned point counts")
+            yield path, e_values
+        return
+
+    if paths.ndim != 3:
+        raise ValueError(
+            f"layer material arrays must be a 3D numeric array or legacy object array, got shape {paths.shape}"
+        )
+    expected_shape = paths.shape[:2]
+    if extrusion.ndim != 2 or extrusion.shape != expected_shape:
+        raise ValueError(
+            f"layer E arrays must be a 2D numeric array shaped {expected_shape}, got shape {extrusion.shape}"
+        )
+
+    for raw_path, raw_e in zip(paths, extrusion):
+        path = np.asarray(raw_path)
+        e_values = np.asarray(raw_e)
+        if not np.issubdtype(path.dtype, np.floating):
+            raise ValueError("path arrays must use a floating-point dtype")
+        valid_rows = ~np.isnan(path).all(axis=1)
+        if np.isnan(path[valid_rows]).any():
+            raise ValueError("path padding rows must be all-NaN; partial NaN rows are invalid")
+        if np.isnan(e_values[valid_rows]).any():
+            raise ValueError("path E values must be finite for all valid path points")
+        if (~np.isnan(e_values[~valid_rows])).any():
+            raise ValueError("path E padding must match path NaN padding rows")
+        yield path[valid_rows], e_values[valid_rows]
+
+
+def _normalize_extrusion(raw_e, point_count: int) -> np.ndarray | None:
+    if raw_e is None:
+        return None
+    values = np.asarray(raw_e, dtype=np.float64)
+    if values.ndim != 1 or values.shape[0] != point_count:
+        raise ValueError(
+            f"path E array must be 1D with length {point_count}, got shape {values.shape}"
+        )
+    if not np.isfinite(values).all():
+        raise ValueError("path E values must be finite")
+    if values.shape[0] > 1 and np.any(np.diff(values) < -1e-6):
+        raise ValueError("path E profile must be cumulative and non-decreasing")
+    return np.array(values, dtype=np.float64, copy=True)
 
 
 def _iter_raw_paths(raw_paths):
