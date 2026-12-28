@@ -1028,7 +1028,7 @@ def _append_initial_start_xy_travel(
     start_pose = Position(
         x=0.0,
         y=0.0,
-        z=first_pose.z,
+        z=0.0,
         a=float(params.default_a),
         b=float(params.default_b),
         c=float(params.default_c),

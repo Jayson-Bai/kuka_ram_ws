@@ -962,7 +962,7 @@ def test_start_xy_offsets_source_paths_and_inserts_initial_travel_without_z_over
     assert travel_moves[0].raw == "external_npz_start_xy_travel"
     assert travel_moves[0].start_pos.x == pytest.approx(0.0)
     assert travel_moves[0].start_pos.y == pytest.approx(0.0)
-    assert travel_moves[0].start_pos.z == pytest.approx(0.5)
+    assert travel_moves[0].start_pos.z == pytest.approx(0.0)
     assert travel_moves[0].pos.x == pytest.approx(50.0)
     assert travel_moves[0].pos.y == pytest.approx(50.0)
     assert travel_moves[0].pos.z == pytest.approx(0.5)

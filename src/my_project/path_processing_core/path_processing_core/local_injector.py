@@ -453,7 +453,52 @@ def _finite_and_lengths(arrays: dict[str, np.ndarray]) -> None:
         raise ValueError("NPZ seq is not contiguous")
 
 
-def _rebuild_resin(arrays, manifest, roles, move_types, new_value, base_value, dt, feed):
+def _plan_startup_resin_segments(
+    origin_pose: np.ndarray,
+    target_pose: np.ndarray,
+    *,
+    xy_feed_mm_s: float,
+    z_feed_mm_s: float = 10.0,
+) -> list[tuple[np.ndarray, np.ndarray, float]]:
+    """Plan collision-safe, Z-monotonic startup TRAVEL segments from origin to target.
+
+    Combines first-layer height and resin Z compensation into one net move:
+    - Same XY/ABC: single monotonic vertical segment (no up-then-down bounce).
+    - Non-zero XY/ABC with target Z <= origin Z (typical negative compensation):
+      travel horizontally at the higher origin Z first, then descend vertically.
+    - Non-zero XY/ABC with target Z > origin Z:
+      ascend vertically at origin first, then travel horizontally at target Z.
+    """
+    origin = np.asarray(origin_pose, dtype=np.float64)
+    target = np.asarray(target_pose, dtype=np.float64)
+    xy_dist = float(math.hypot(float(target[0] - origin[0]), float(target[1] - origin[1])))
+    abc_diff = float(np.max(np.abs(target[3:6] - origin[3:6])))
+    dz = float(target[2] - origin[2])
+    has_xy_or_abc = xy_dist > 1e-6 or abc_diff > 1e-6
+    has_z = abs(dz) > 1e-6
+    if not has_xy_or_abc and not has_z:
+        return []
+    z_feed = max(1e-3, float(z_feed_mm_s))
+    xy_feed = max(1e-3, min(float(xy_feed_mm_s), 20.0))
+    if not has_xy_or_abc:
+        return [(origin, target, z_feed)]
+    if dz <= 1e-6:
+        corner = target.copy()
+        corner[2] = origin[2]
+        segments = [(origin, corner, xy_feed)]
+        if has_z:
+            segments.append((corner, target, z_feed))
+        return segments
+    corner = origin.copy()
+    corner[2] = target[2]
+    return [
+        (origin, corner, z_feed),
+        (corner, target, xy_feed),
+    ]
+
+
+def _rebuild_resin(arrays, manifest, roles, move_types, new_value, base_value, dt, feed, event_vocab=None) -> bool:
+    """Rebuild resin Z compensation; return True iff a new path_id was allocated."""
     block = next((item for item in manifest.get("blocks", []) if item.get("kind") == "resin_z_compensation"), None)
     if block is None:
         raise ValueError("manifest has no resin_z_compensation block")
@@ -462,12 +507,133 @@ def _rebuild_resin(arrays, manifest, roles, move_types, new_value, base_value, d
     indices = np.flatnonzero(mask)
     comp_code = _code(roles, "resin_z_compensation")
     print_codes = {_code(move_types, name) for name in ("PRINT", "PRINT_FIT") if name in move_types.values()}
+    travel_codes = {_code(move_types, name) for name in ("TRAVEL", "TRAVEL_FIT") if name in move_types.values()}
     effective = np.flatnonzero(
         (arrays["event_flag"] == 0)
         & np.isin(arrays["move_type"], list(print_codes))
     )
     if not len(effective):
         raise ValueError("cannot locate first effective print path for resin compensation")
+
+    first_print = int(effective[0])
+    # Check whether the prefix before the first effective print consists purely
+    # of startup events and non-extruding resin startup TRAVEL moves (no tool
+    # change or cut block).  When a real startup motion exists from origin to
+    # the first layer height (e.g. Z 0 -> +0.5 mm), fold it together with the
+    # resin Z compensation into one collision-safe, Z-monotonic move so the
+    # robot never bounces upward before descending.
+    can_fold_prefix = False
+    first_travel_idx = -1
+    prefix_has_travel = False
+    if first_print > 0:
+        prefix_bids = arrays["core_injection_block_id"][:first_print]
+        prefix_events_mask = arrays["event_flag"][:first_print] != 0
+        prefix_non_events = np.flatnonzero(~prefix_events_mask)
+        forbidden_events: set[int] = set()
+        if event_vocab:
+            for ev_name in ("tool_change_cf", "tool_change_resin", "cut"):
+                for ev_code, text in event_vocab.items():
+                    if text == ev_name:
+                        forbidden_events.add(int(ev_code))
+        no_forbidden_events = (
+            not forbidden_events
+            or not np.any(
+                prefix_events_mask
+                & np.isin(arrays["event_type"][:first_print], list(forbidden_events))
+            )
+        )
+        only_resin_or_unmarked_blocks = bool(np.all((prefix_bids == -1) | (prefix_bids == bid)))
+        anchor_tool = int(arrays["tool_id"][first_print])
+        if no_forbidden_events and only_resin_or_unmarked_blocks:
+            if len(prefix_non_events) == 0:
+                # Prefix contains only startup EVENT rows (e.g. after a previous
+                # exact cancellation where net startup move was 0 mm, or a base
+                # NPZ that omitted startup travel).  Insert monotonic startup
+                # motion before any trailing extrude_reset event preceding print.
+                can_fold_prefix = True
+                prefix_has_travel = False
+                reset_codes = {
+                    int(ev_code)
+                    for ev_code, text in (event_vocab or {}).items()
+                    if text == "extrude_reset"
+                }
+                insert_idx = first_print
+                while (
+                    insert_idx > 0
+                    and arrays["event_flag"][insert_idx - 1] != 0
+                    and int(arrays["event_type"][insert_idx - 1]) in reset_codes
+                ):
+                    insert_idx -= 1
+                first_travel_idx = insert_idx
+            elif (
+                bool(np.all(np.isin(arrays["move_type"][prefix_non_events], list(travel_codes))))
+                and bool(np.all(arrays["tool_id"][prefix_non_events] == anchor_tool))
+            ):
+                origin_pose = _pose_from_arrays(arrays, 0)
+                first_travel_idx = int(prefix_non_events[0])
+                unmarked_travels = prefix_non_events[arrays["core_injection_block_id"][prefix_non_events] != bid]
+                has_unmarked_motion = False
+                if len(unmarked_travels):
+                    pose_keys = _HIGH_PRECISION_POSE_FIELDS if _has_high_precision(arrays) else ("x", "y", "z", "a", "b", "c")
+                    unmarked_poses = np.column_stack([arrays[k][unmarked_travels].astype(np.float64) for k in pose_keys])
+                    has_unmarked_motion = bool(np.any(np.max(np.abs(unmarked_poses - origin_pose[None, :]), axis=1) > 1e-6))
+                already_folded = int(arrays["core_injection_block_id"][first_travel_idx]) == bid
+                if has_unmarked_motion or already_folded:
+                    can_fold_prefix = True
+                    prefix_has_travel = True
+
+    if can_fold_prefix:
+        origin_pose = _pose_from_arrays(arrays, 0)
+        anchor_pose = _pose_from_arrays(arrays, first_print)
+        target_pose = anchor_pose.copy()
+        target_pose[2] += float(new_value) - float(base_value)
+        template = int(first_travel_idx) if prefix_has_travel else max(0, int(first_travel_idx) - 1)
+        travel_code = _code(move_types, "TRAVEL")
+        tool_id = int(arrays["tool_id"][first_print])
+        e_start = float(arrays["e64"][template] if "e64" in arrays else arrays["e"][template])
+        segments = _plan_startup_resin_segments(
+            origin_pose,
+            target_pose,
+            xy_feed_mm_s=float(feed),
+            z_feed_mm_s=10.0,
+        )
+        allocated_new_pid = (not prefix_has_travel) and bool(segments)
+        if prefix_has_travel:
+            comp_path_id = int(arrays["path_id"][first_travel_idx])
+        elif allocated_new_pid:
+            comp_path_id = (
+                int(np.max(arrays["path_id"][:first_travel_idx])) + 1
+                if first_travel_idx > 0
+                else 1
+            )
+        else:
+            comp_path_id = int(arrays["path_id"][template])
+        motion_rows: list[dict[str, Any]] = []
+        for seg_start, seg_end, seg_feed in segments:
+            samples = _sample_segment(
+                seg_start,
+                seg_end,
+                e_start,
+                0.0,
+                raw="resin_z_print_compensation",
+                feed_mm_s=seg_feed,
+                dt=dt,
+            )
+            seg_rows = _motion_rows(
+                arrays, template, samples, bid, comp_code, travel_code, tool_id
+            )
+            for row in seg_rows:
+                row["path_id"] = comp_path_id
+            motion_rows.extend(seg_rows)
+        if motion_rows:
+            motion_rows[-1]["path_end_flag"] = 1
+        trailing_events = [
+            _row(arrays, int(i))
+            for i in range(first_travel_idx, first_print)
+            if arrays["event_flag"][i] != 0
+        ]
+        _replace(arrays, first_travel_idx, first_print, motion_rows + trailing_events)
+        return allocated_new_pid
 
     comp = np.flatnonzero(mask & (arrays["core_injection_role"] == comp_code))
     previous_compensation_path_id = int(arrays["path_id"][int(comp[0])]) if len(comp) else None
@@ -518,6 +684,7 @@ def _rebuild_resin(arrays, manifest, roles, move_types, new_value, base_value, d
     if not rows and previous_compensation_path_id is not None:
         arrays["path_id"][arrays["path_id"] > previous_compensation_path_id] -= 1
     _replace(arrays, insert_at, remove_end, rows)
+    return bool(rows) and previous_compensation_path_id is None
 
 
 def _apply_global_transforms(
@@ -1358,7 +1525,7 @@ def _rebuild_cut(
 
 
 
-def _reassign_path_ids(arrays, roles, move_types, base_resin, new_resin):
+def _reassign_path_ids(arrays, roles, move_types, base_resin, new_resin, *, inserted_new_path_id: bool | None = None):
     """Recreate Core path-id allocation after local block replacement."""
     print_codes = {
         _code(move_types, name)
@@ -1381,18 +1548,18 @@ def _reassign_path_ids(arrays, roles, move_types, base_resin, new_resin):
         return
     base_has_resin = abs(float(base_resin)) > 1e-9
     new_has_resin = abs(float(new_resin)) > 1e-9
-    if base_has_resin == new_has_resin:
+    should_shift = (
+        bool(inserted_new_path_id)
+        if inserted_new_path_id is not None
+        else (not base_has_resin and new_has_resin)
+    )
+    if not should_shift:
         for index in np.flatnonzero(arrays["path_end_flag"] != 0):
             if np.any((arrays["event_flag"][index + 1:] == 0) & (arrays["path_id"][index + 1:] == arrays["path_id"][index])):
                 arrays["path_end_flag"][index] = 0
         return
     comp_code = _code(roles, "resin_z_compensation")
     comp_rows = np.flatnonzero(arrays["core_injection_role"] == comp_code)
-    if not new_has_resin:
-        for index in np.flatnonzero(arrays["path_end_flag"] != 0):
-            if np.any((arrays["event_flag"][index + 1:] == 0) & (arrays["path_id"][index + 1:] == arrays["path_id"][index])):
-                arrays["path_end_flag"][index] = 0
-        return
     if not len(comp_rows):
         raise ValueError("rebuilt resin compensation rows are missing")
     compensation_path_id = int(arrays["path_id"][int(comp_rows[0])])
@@ -2077,8 +2244,12 @@ def _inject_npz(input_path: str | Path, output_path: str | Path | None = None, *
             "use Core full export for this parameter magnitude"
         )
     _rebuild_resin_extrusion(arrays, static, roles, extrusion_plans, dt)
+    inserted_resin_path_id = False
     if resin_changed:
-        _rebuild_resin(arrays, manifest, roles, move_types, new_resin, current_resin, dt, feed)
+        inserted_resin_path_id = _rebuild_resin(
+            arrays, manifest, roles, move_types, new_resin, current_resin, dt, feed,
+            event_vocab=event_names,
+        )
     _apply_global_transforms(
         arrays,
         manifest,
@@ -2115,7 +2286,10 @@ def _inject_npz(input_path: str | Path, output_path: str | Path | None = None, *
                 ),
                 new_resin=new_resin,
             )
-    _reassign_path_ids(arrays, roles, move_types, current_resin, new_resin)
+    _reassign_path_ids(
+        arrays, roles, move_types, current_resin, new_resin,
+        inserted_new_path_id=inserted_resin_path_id,
+    )
     _repair(arrays, dt)
     manifest["base_parameters"] = dict(base)
     manifest["base_parameters"].update(overrides)

@@ -1380,6 +1380,76 @@ def export_npz(
         active_injection_kind = "resin"
         resin_z_offset = resin_z_print_compensation_mm
 
+    def _append_merged_startup_resin_compensation(
+            start_p: Position, raw_end_p: Position, layer: int, line: int):
+        nonlocal resin_z_compensation_appended, resin_z_offset
+        nonlocal active_injection_block_id, active_injection_kind
+        if resin_z_compensation_appended:
+            return
+        resin_z_compensation_appended = True
+        target_p = Position(
+            raw_end_p.x,
+            raw_end_p.y,
+            raw_end_p.z + resin_z_print_compensation_mm,
+            raw_end_p.a,
+            raw_end_p.b,
+            raw_end_p.c,
+        )
+        xy_dist = math.hypot(target_p.x - start_p.x, target_p.y - start_p.y)
+        abc_diff = max(
+            abs(target_p.a - start_p.a),
+            abs(target_p.b - start_p.b),
+            abs(target_p.c - start_p.c),
+        )
+        dz = target_p.z - start_p.z
+        has_xy_or_abc = xy_dist > 1e-6 or abc_diff > 1e-6
+        has_z = abs(dz) > 1e-6
+        xy_feed = max(1e-3, min(float(default_feed_mm_s), 20.0))
+        z_feed = 10.0
+        segments: list[tuple[Position, Position, float]] = []
+        if has_xy_or_abc or has_z:
+            if not has_xy_or_abc:
+                segments = [(start_p, target_p, z_feed)]
+            elif dz <= 1e-6:
+                corner = Position(
+                    target_p.x, target_p.y, start_p.z,
+                    target_p.a, target_p.b, target_p.c,
+                )
+                segments = [(start_p, corner, xy_feed)]
+                if has_z:
+                    segments.append((corner, target_p, z_feed))
+            else:
+                corner = Position(
+                    start_p.x, start_p.y, target_p.z,
+                    start_p.a, start_p.b, start_p.c,
+                )
+                segments = [(start_p, corner, z_feed), (corner, target_p, xy_feed)]
+        if segments:
+            occ = _ensure_segment(layer, "TRAVEL")
+            for seg_index, (seg_start, seg_end, seg_feed) in enumerate(segments):
+                gc = GlobalCurveCommand(
+                    type="TRAVEL",
+                    cmd="SPLINE",
+                    start_pos=seg_start,
+                    control_points=[seg_end, seg_end, seg_end],
+                    e_val=0.0,
+                    delta_e=0.0,
+                    feedrate=seg_feed * 60.0,
+                    line=line,
+                    raw="resin_z_print_compensation",
+                    constraints=[],
+                    original_moves=[],
+                )
+                _append_sample(
+                    gc, layer, "TRAVEL", occ,
+                    mark_path_end=(seg_index == len(segments) - 1),
+                    marker_block_id=1,
+                    marker_role=injection_role_map["resin_z_compensation"],
+                )
+        active_injection_block_id = 1
+        active_injection_kind = "resin"
+        resin_z_offset = resin_z_print_compensation_mm
+
     def _append_extrude_wait(
             cmd: ExtrudeWait, layer: int, subtype: str, occ: int, mark_path_end: bool = True,
             boundary_role: str | None = None):
@@ -2274,6 +2344,27 @@ def export_npz(
                 ):
                     cmd.start_pos = _Pos(last_pose.x, last_pose.y, last_pose.z,
                                          last_pose.a, last_pose.b, last_pose.c)
+            if (
+                delay_resin_z_compensation
+                and not resin_z_compensation_appended
+                and _is_external_npz_start_xy_travel(cmd)
+                and pending_tool_change_bridge is None
+                and abs(float(resin_z_print_compensation_mm)) > 1e-9
+            ):
+                raw_motion = max(
+                    abs(cmd.pos.x - cmd.start_pos.x),
+                    abs(cmd.pos.y - cmd.start_pos.y),
+                    abs(cmd.pos.z - cmd.start_pos.z),
+                    abs(cmd.pos.a - cmd.start_pos.a),
+                    abs(cmd.pos.b - cmd.start_pos.b),
+                    abs(cmd.pos.c - cmd.start_pos.c),
+                )
+                if raw_motion > 1e-6:
+                    flush_moves()
+                    _append_merged_startup_resin_compensation(
+                        cmd.start_pos, cmd.pos, cmd.layer, cmd.line
+                    )
+                    continue
             if current_type is None:
                 current_type = cmd.type
                 current_layer = cmd.layer
