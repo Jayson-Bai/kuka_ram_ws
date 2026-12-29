@@ -322,6 +322,7 @@ def test_required_core_capabilities_and_fiber_polyline_policy_fail_closed(tmp_pa
                 "source_e_profile_mode": "piecewise_preserve_v1",
                 "fiber_geometry_policy": "preserve_polyline",
                 "required_core_capabilities": [
+                    "explicit_skeleton_arc_e_v1",
                     "fiber_preserve_polyline",
                     "fiber_corner_slowdown",
                     "resin_coasting",
@@ -335,6 +336,7 @@ def test_required_core_capabilities_and_fiber_polyline_policy_fail_closed(tmp_pa
         source_job_to_parsed_commands(load_source_npz(src_fiber), ProcessParams())
     msg = str(exc_info.value)
     for cap in (
+        "explicit_skeleton_arc_e_v1",
         "fiber_preserve_polyline",
         "fiber_corner_slowdown",
         "resin_coasting",
@@ -342,7 +344,7 @@ def test_required_core_capabilities_and_fiber_polyline_policy_fail_closed(tmp_pa
     ):
         assert cap in msg
 
-    # 2. Resin-only conformal source NPZ requiring resin_coasting also fails closed.
+    # 2. Resin-only conformal source NPZ requiring explicit_skeleton_arc_e_v1 + resin_coasting also fails closed.
     src_resin_only = tmp_path / "conformal_resin_caps.npz"
     _write_source_npz(
         src_resin_only,
@@ -352,11 +354,11 @@ def test_required_core_capabilities_and_fiber_polyline_policy_fail_closed(tmp_pa
             "format": "external_layer_paths_v1",
             "core_processing": {
                 "source_e_profile_mode": "piecewise_preserve_v1",
-                "required_core_capabilities": ["resin_coasting"],
+                "required_core_capabilities": ["explicit_skeleton_arc_e_v1", "resin_coasting"],
             },
         },
     )
-    with pytest.raises(ValueError, match="resin_coasting"):
+    with pytest.raises(ValueError, match="explicit_skeleton_arc_e_v1"):
         source_job_to_parsed_commands(load_source_npz(src_resin_only), ProcessParams())
 
     # 3. fiber_geometry_policy="preserve_polyline" alone (even without list) must fail closed.
