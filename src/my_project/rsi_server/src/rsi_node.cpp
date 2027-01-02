@@ -52,6 +52,8 @@
 #include <runtime_logging_core/rsi_telemetry.hpp>
 #include <runtime_logging_core/whitelist.hpp>
 
+#include "rsi_server/startup_preheat.hpp"
+
 
 //自定义消息接口
 using my_project_interfaces::msg::TrajectoryPoint; //TCP轨迹点
@@ -133,6 +135,11 @@ private:
   std::atomic<bool> pause_request_active_{false};
   std::atomic<bool> pause_anchor_pending_{false};
   std::atomic<bool> tool_head_fault_resume_pending_{false};
+  bool startup_preheat_checked_{false};
+  bool first_traj_sent_{false};
+  uint32_t startup_gather_cycles_{0};
+  std::optional<uint32_t> startup_preheat_resume_seq_;
+  std::deque<rsi_server::StartupPreheatStep> startup_preheat_queue_;
   TrajectoryPoint pause_anchor_;
   bool pause_anchor_valid_{false};
   int pause_settle_remaining_{0};
@@ -523,7 +530,10 @@ private:
       //状态机 严格对齐seq
       if (current_state == State::RUN || current_state == State::PAUSE_ARMED) {
         const bool capture_after_send = pause_anchor_pending_.load() && static_cast<bool>(last_sent_);
-        if (!capture_after_send && should_enter_wait(next_seq_)) {
+        bool startup_hold_traj = false;
+        if (!capture_after_send && advance_startup_preheat(startup_hold_traj)) {
+          // 启动预热阶段优先执行：先关双风扇 -> 并行下发加热并等待达温 -> 再开风扇
+        } else if (!capture_after_send && should_enter_wait(next_seq_)) {
           current_wait_ = pop_next_event();
           if (current_wait_) {
             if (current_wait_->event_type == "extrude_reset") {
@@ -553,9 +563,11 @@ private:
           // blocking event keeps last_sent_; nonblocking event continues below
         }
         if (!current_wait_) {
-          if (state_.load() != State::PAUSE_MATERIAL_CHANGE) {
+          if (state_.load() != State::PAUSE_MATERIAL_CHANGE && !startup_hold_traj) {
             while (auto tp = pop_next_traj()) {
-              if (next_seq_ == 0 && tp->seq > 0) {
+              if (!first_traj_sent_ && tp->seq > next_seq_ &&
+                !has_event_between(next_seq_, tp->seq))
+              {
                 // 首包对齐：允许从第一条轨迹的序号起步
                 next_seq_ = tp->seq;
               }
@@ -566,6 +578,7 @@ private:
                 to_send = *tp;
                 apply_pause_extrude_offset(to_send);
                 last_sent_ = to_send;
+                first_traj_sent_ = true;
                 ++next_seq_;
                 resync_sent_ = false;
               } else { //队头比期望快
@@ -578,6 +591,7 @@ private:
                   to_send = *tp;
                   apply_pause_extrude_offset(to_send);
                   last_sent_ = to_send;
+                  first_traj_sent_ = true;
                   ++next_seq_;
                   resync_sent_ = false;
                 } else {
@@ -1043,6 +1057,118 @@ private:
     return event_seq_seen_.find(seq) != event_seq_seen_.end();
   }
 
+  bool advance_startup_preheat(bool & hold_traj)
+  {
+    hold_traj = false;
+    if (!startup_preheat_checked_) {
+      constexpr uint32_t kStartupGatherMaxCycles = 25u;
+      std::deque<rsi_server::StartupEventRecord> records;
+      uint32_t first_traj_seq = std::numeric_limits<uint32_t>::max();
+      bool has_traj = false;
+      {
+        std::lock_guard<std::mutex> tlk(traj_mutex_);
+        if (!traj_queue_.empty()) {
+          has_traj = true;
+          first_traj_seq = traj_queue_.front().seq;
+        }
+      }
+      bool need_wait_gather = false;
+      {
+        std::lock_guard<std::mutex> elk(event_mutex_);
+        if (event_queue_.empty()) {
+          if (has_traj) {
+            startup_preheat_checked_ = true;
+          }
+          return false;
+        }
+        if (!rsi_server::is_startup_thermal_or_fan_event(event_queue_.front().event_type) ||
+          event_queue_.front().trigger_seq >= first_traj_seq)
+        {
+          startup_preheat_checked_ = true;
+          return false;
+        }
+        bool has_non_startup_event = false;
+        for (const auto & ev : event_queue_) {
+          if (!rsi_server::is_startup_thermal_or_fan_event(ev.event_type)) {
+            has_non_startup_event = true;
+            break;
+          }
+        }
+        if (!has_traj && !has_non_startup_event &&
+          startup_gather_cycles_ < kStartupGatherMaxCycles)
+        {
+          ++startup_gather_cycles_;
+          need_wait_gather = true;
+        } else {
+          for (const auto & ev : event_queue_) {
+            records.push_back(rsi_server::StartupEventRecord{
+              ev.event_type, ev.payload, ev.event_src_line, ev.trigger_seq});
+          }
+        }
+      }
+      if (need_wait_gather) {
+        hold_traj = true;
+        return true;
+      }
+
+      const auto plan = rsi_server::build_startup_preheat_plan(
+        records,
+        first_traj_seq,
+        [this]() { return next_pause_event_seq(); });
+      startup_preheat_checked_ = true;
+
+      if (plan.active) {
+        {
+          std::lock_guard<std::mutex> elk(event_mutex_);
+          for (size_t i = 0; i < plan.consumed_event_count && !event_queue_.empty(); ++i) {
+            event_queue_.pop_front();
+          }
+        }
+        startup_preheat_queue_.assign(plan.steps.begin(), plan.steps.end());
+        startup_preheat_resume_seq_ = plan.resume_seq;
+        RCLCPP_INFO(
+          get_logger(),
+          "启用启动预热流程：先关闭双喷头风扇，再按顺序并行下发加热任务并等待达到20°C阈值后开启风扇 "
+          "(原事件数=%zu, 执行步骤=%zu, 续接seq=%u)",
+          plan.consumed_event_count, startup_preheat_queue_.size(), plan.resume_seq);
+      }
+    }
+
+    if (startup_preheat_queue_.empty()) {
+      if (startup_preheat_resume_seq_) {
+        if (next_seq_ < *startup_preheat_resume_seq_) {
+          next_seq_ = *startup_preheat_resume_seq_;
+        }
+        startup_preheat_resume_seq_.reset();
+      }
+      return false;
+    }
+
+    while (!startup_preheat_queue_.empty()) {
+      const auto step = startup_preheat_queue_.front();
+      startup_preheat_queue_.pop_front();
+      PlannedEvent ev;
+      ev.stamp = now();
+      ev.event_type = step.event.event_type;
+      ev.payload = step.event.payload;
+      ev.event_src_line = step.event.event_src_line;
+      ev.trigger_seq = step.event.trigger_seq;
+      triggered_event_pub_->publish(ev);
+      if (ev.trigger_seq < kSyntheticPauseEventSeqBase) {
+        last_event_seq_triggered_ = ev.trigger_seq;
+      }
+      if (step.wait_for_ready) {
+        current_wait_ = ev;
+        state_.store(State::WAIT);
+        hold_traj = true;
+        return true;
+      }
+    }
+
+    hold_traj = true;
+    return true;
+  }
+
   void on_print_test_command(const std::string & cmd)
   {
     if (cmd == "RESET") {
@@ -1060,6 +1186,11 @@ private:
         event_seq_seen_.clear();
       }
       current_wait_.reset();
+      startup_preheat_queue_.clear();
+      startup_preheat_resume_seq_.reset();
+      startup_preheat_checked_ = true;
+      first_traj_sent_ = false;
+      startup_gather_cycles_ = 0;
       clear_pause_extrude_offset();
       material_change_payload_.clear();
       tool_head_fault_resume_pending_.store(false);
@@ -1327,6 +1458,8 @@ private:
       if (state_.load() == State::ABORT) {
         return;                                   // 已在终止流程
       }
+      startup_preheat_queue_.clear();
+      startup_preheat_resume_seq_.reset();
       tool_head_fault_resume_pending_.store(false);
       int frames = static_cast<int>(abort_lift_mm_ / abort_step_mm_);
       abort_lift_remaining_.store(frames);

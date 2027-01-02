@@ -47,6 +47,9 @@ if(BUILD_TESTING)
   target_link_libraries(test_speed_adaptive uart_extrusion_wire)
   ament_add_gtest(test_uniform_feedforward test/test_uniform_feedforward.cpp)
   target_link_libraries(test_uniform_feedforward uart_extrusion_wire)
+  ament_add_gtest(test_heat_wait_tracker test/test_heat_wait_tracker.cpp)
+  target_include_directories(test_heat_wait_tracker PRIVATE include)
+  target_compile_features(test_heat_wait_tracker PRIVATE cxx_std_17)
   ament_add_pytest_test(
     test_extrude_reset_handshake
     test/test_extrude_reset_handshake.py
@@ -58,6 +61,10 @@ if(BUILD_TESTING)
   ament_add_pytest_test(
     test_temperature_ready_threshold
     test/test_temperature_ready_threshold.py
+  )
+  ament_add_pytest_test(
+    test_startup_parallel_preheat_contract
+    test/test_startup_parallel_preheat_contract.py
   )
 
   # the following line skips the linter which checks for copyrights

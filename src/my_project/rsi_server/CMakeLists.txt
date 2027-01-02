@@ -32,7 +32,13 @@ install(TARGETS rsi_node
   DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
   find_package(ament_lint_auto REQUIRED)
+
+  ament_add_gtest(test_startup_preheat test/test_startup_preheat.cpp)
+  target_include_directories(test_startup_preheat PRIVATE include)
+  target_compile_features(test_startup_preheat PRIVATE cxx_std_17)
+
   # the following line skips the linter which checks for copyrights
   # comment the line when a copyright and license is added to all source files
   set(ament_cmake_copyright_FOUND TRUE)

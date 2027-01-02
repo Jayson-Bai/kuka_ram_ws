@@ -12,6 +12,7 @@
 // =============================================================
 
 #include "uart_bridge/extrusion_wire.hpp"
+#include "uart_bridge/heat_wait_tracker.hpp"
 #include "uart_bridge/speed_adaptive.hpp"
 #include "uart_bridge/uniform_feedforward.hpp"
 
@@ -77,6 +78,22 @@ bool is_tool_change_event(const std::string & event_type)
   return event_type == "tool_change_cf" || event_type == "tool_change_resin";
 }
 
+bool is_parallel_heat_start_event(const std::string & event_type)
+{
+  return event_type == "heat_cf_start" || event_type == "heat_resin_start";
+}
+
+std::string normalize_heat_wire_event_type(const std::string & event_type)
+{
+  if (event_type == "heat_cf_start") {
+    return "heat_cf";
+  }
+  if (event_type == "heat_resin_start") {
+    return "heat_resin";
+  }
+  return event_type;
+}
+
 bool are_both_tools_idle(int32_t current_tool)
 {
   // current_tool == 1 为碳纤维使用中，current_tool == 2 为树脂使用中；
@@ -116,6 +133,7 @@ private:
 
   mutable std::mutex event_mutex_;
   std::optional<PlannedEvent> current_event_;
+  uart_bridge::HeatWaitTracker heat_tracker_;
   bool current_event_ack_received_{false};
   bool current_event_done_received_{false};
   uint32_t current_event_wire_id_{0};
@@ -522,6 +540,23 @@ private:
     const uint32_t wire_request_id =
       next_wire_request_id_.fetch_add(1, std::memory_order_relaxed);
     const std::string arg = ev.payload.empty() ? "0" : ev.payload;
+    const bool parallel_heat_start = is_parallel_heat_start_event(ev.event_type);
+    const std::string wire_event_type = normalize_heat_wire_event_type(ev.event_type);
+    const bool is_heat_event =
+      wire_event_type == "heat_cf" || wire_event_type == "heat_resin";
+    std::optional<float> parsed_heat_target;
+    if (is_heat_event) {
+      try {
+        float target = std::stof(ev.payload);
+        if (std::isfinite(target)) {
+          parsed_heat_target = target;
+        }
+      } catch (const std::exception & e) {
+        RCLCPP_WARN_THROTTLE(
+          get_logger(), *get_clock(), 2000,
+          "温控参数解析失败：%s", e.what());
+      }
+    }
     std::ostringstream oss;
     {
       std::lock_guard<std::mutex> lk(event_mutex_);
@@ -563,12 +598,25 @@ private:
           std::llround(scaled_target_mm * 1000000.0));
         oss << "EV " << wire_request_id << " extrude_sync " << tool_id << " "
             << target_um << " " << timeout_ms << " " << last_cut_wire_id_ << "\n";
+        heat_tracker_.reset();
         current_event_ = ev;
+        current_event_ack_received_ = false;
+        current_event_done_received_ = false;
+        current_event_wire_id_ = wire_request_id;
+      } else if (parallel_heat_start) {
+        oss << "EV " << wire_request_id << " " << wire_event_type << " " << arg << "\n";
+        heat_tracker_.register_parallel_start(wire_event_type, parsed_heat_target);
+        current_event_.reset();
         current_event_ack_received_ = false;
         current_event_done_received_ = false;
         current_event_wire_id_ = wire_request_id;
       } else {
         oss << "EV " << wire_request_id << " " << ev.event_type << " " << arg << "\n";
+        if (is_heat_event) {
+          heat_tracker_.register_heat_wait(wire_event_type, parsed_heat_target);
+        } else {
+          heat_tracker_.reset();
+        }
         current_event_ = ev;
         current_event_ack_received_ = false;
         current_event_done_received_ = false;
@@ -578,19 +626,12 @@ private:
     if (is_tool_change_event(ev.event_type)) {
       tool_head_fault_active_.store(false);
     }
-    if (ev.event_type == "heat_cf" || ev.event_type == "heat_resin") {
-      try {
-        float target = std::stof(ev.payload);
-        std::lock_guard<std::mutex> lk(status_cache_mutex_);
-        if (ev.event_type == "heat_cf") {
-          status_.target_temp_cf = target;
-        } else {
-          status_.target_temp_resin = target;
-        }
-      } catch (const std::exception & e) {
-        RCLCPP_WARN_THROTTLE(
-          get_logger(), *get_clock(), 2000,
-          "温控参数解析失败：%s", e.what());
+    if (is_heat_event && parsed_heat_target.has_value()) {
+      std::lock_guard<std::mutex> lk(status_cache_mutex_);
+      if (wire_event_type == "heat_cf") {
+        status_.target_temp_cf = *parsed_heat_target;
+      } else {
+        status_.target_temp_resin = *parsed_heat_target;
       }
     }
     write_line(oss.str());
@@ -604,7 +645,7 @@ private:
       return;
     }
     set_ready_state(false, ev.trigger_seq, ev.event_type);
-    publish_ready_state(ev_info);
+    publish_ready_state(parallel_heat_start ? (ev_info + " parallel_start") : ev_info);
     invalidate_speed_adaptive_anchors_if_active();
     invalidate_uniform_anchors_if_active();
   }
@@ -612,7 +653,7 @@ private:
   bool has_pending_event() const
   {
     std::lock_guard<std::mutex> lk(event_mutex_);
-    return current_event_.has_value();
+    return current_event_.has_value() || heat_tracker_.has_active();
   }
 
   void reset_extrude_forward_state()
@@ -871,15 +912,24 @@ private:
     const auto & ev = *current_event_;
     bool done = false;
     constexpr float TEMP_EPS = 20.0f;
+    constexpr float TARGET_MATCH_EPS = 1.0f;
     Status snapshot;
     {
       std::lock_guard<std::mutex> sk(status_cache_mutex_);
       snapshot = status_;
     }
-    if (ev.event_type == "heat_cf") {
-      done = std::abs(snapshot.current_temp_cf - snapshot.target_temp_cf) <= TEMP_EPS;
-    } else if (ev.event_type == "heat_resin") {
-      done = std::abs(snapshot.current_temp_resin - snapshot.target_temp_resin) <= TEMP_EPS;
+    if (ev.event_type == "heat_cf" || ev.event_type == "heat_resin") {
+      const bool cf_temp_ready =
+        std::abs(snapshot.current_temp_cf - snapshot.target_temp_cf) <= TEMP_EPS;
+      const bool resin_temp_ready =
+        std::abs(snapshot.current_temp_resin - snapshot.target_temp_resin) <= TEMP_EPS;
+      done = heat_tracker_.is_ready(
+        ev.event_type,
+        snapshot.target_temp_cf,
+        cf_temp_ready,
+        snapshot.target_temp_resin,
+        resin_temp_ready,
+        TARGET_MATCH_EPS);
     } else if (ev.event_type == "tool_change_cf" || ev.event_type == "tool_change_resin") {
       try {
         int target_tool = std::stoi(ev.payload);
@@ -911,6 +961,9 @@ private:
     }
 
     if (done) {
+      if (ev.event_type == "heat_cf" || ev.event_type == "heat_resin") {
+        heat_tracker_.reset();
+      }
       set_ready_state(true, ev.trigger_seq, ev.event_type);
       publish_ready_state("event_done");
       if (ev.event_type == "extrude_reset") {
@@ -947,6 +1000,7 @@ private:
     if (cmd == "RESET") {
       {
         std::lock_guard<std::mutex> lk(event_mutex_);
+        heat_tracker_.reset();
         current_event_ack_received_ = false;
         current_event_done_received_ = false;
         cut_done_received_ = false;
@@ -982,6 +1036,11 @@ private:
       paused_.store(false);
       RCLCPP_INFO(get_logger(), "uart_node收到RESUME命令，恢复挤出转发");
     } else if (cmd == "ABORT") {
+      {
+        std::lock_guard<std::mutex> lk(event_mutex_);
+        current_event_.reset();
+        heat_tracker_.reset();
+      }
       tool_head_fault_active_.store(false);
       aborted_.store(true);
       paused_.store(true);
